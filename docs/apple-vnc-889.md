@@ -6,13 +6,7 @@ Apple Virtualization guests between July and September 2026, and read from the
 binaries those guests ship where the wire could not show a server's rules. A
 macOS update is free to invalidate any of it.
 
-This document states behaviour and the rules zDesk follows because of it. The
-evidence behind it is archived outside the repository, in
-`apple-screensharing-audit-2026-09-28`:
-- function-level traces of Apple's viewer, `screensharingd` and
-  `ScreensharingAgent`;
-- captures, daemon logs and probe scripts;
-- a copy of this document's earlier, fully detailed revision.
+This document states behaviour and the rules zDesk follows because of it.
 
 The implementation is `src/vnc_record.rs` (the 003.889 record layer),
 `src/vnc_apple.rs` (Apple's messages and encodings), `src/vnc_apple_media.rs`
