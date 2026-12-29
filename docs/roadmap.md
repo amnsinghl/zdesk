@@ -68,10 +68,11 @@ Left to the system, the buffer lets the Mac's updates wait in the gateway behind
 a slow browser. What fits is a buffer that follows the browser's painting, from 32 KiB
 up, and two things stand in the way, both found on 2026-12-28:
 
-- **Linux does not open the window past the one the connection opened with**
-  for a buffer set after connecting, however large: about 64 KB. Raising it
-  takes `TCP_WINDOW_CLAMP` beside the buffer, a `libc` call socket2 does not
-  make, and whether macOS and Windows honour a raised buffer is not known.
+- **On Linux a buffer set after connecting lowers the clamp on the window to
+  fit it, and a larger one set later does not raise it again:** 32 KiB raised to
+  4 MB kept a window of about 64 KB. Raising it takes `TCP_WINDOW_CLAMP` beside
+  the buffer, a `libc` call socket2 does not make, and whether macOS and Windows
+  honour a raised buffer is not known.
 - **The painting's measure needs work.** A prototype that set both, to twice
   50 ms of painting, still sent only 11 MB/s on the open link, and let up to
   3 MB wait behind a slow browser as the motion began.
@@ -100,15 +101,22 @@ one that fits. Absent a pin, today's behavior stands.
 ### An RDP host's socket after its pipeline closes
 
 While an H.264 session's pipeline is open, the host's socket is given a 32 KB
-receive buffer after connecting (`PASSED_RECEIVE_BUFFER`,
-[The pipeline, passed on](rdp-client.md#the-pipeline-passed-on)), and given the
-buffer it had back when the pipeline closes. On Linux a buffer set after
-connecting is not grown past the window the connection opened with, about
-64 KB, so the one given back may not let the host send any faster than the
-small one did: a Standard Mac's connection showed it on 2026-12-28
-([A Standard Mac's Adaptive picture at a fast link's rate](#a-standard-macs-adaptive-picture-at-a-fast-links-rate)).
-Whether it holds a host that draws with bitmap updates after its pipeline
-closes is to be checked against a Windows host.
+receive buffer (`PASSED_RECEIVE_BUFFER`,
+[The pipeline, passed on](rdp-client.md#the-pipeline-passed-on)), and when the
+pipeline closes it is given the size read back before. On Linux that is two
+limits, and neither is put back:
+
+- **The buffer.** Linux reports a buffer as twice what was asked for and sets
+  twice what it is given, up to its limit, so the size read back is not the one
+  to give it, and the system's own sizing stays off once a buffer is set by hand.
+- **The window.** Setting the small buffer lowers the clamp on the window
+  offered the host, and a larger buffer set later does not raise it again
+  ([A Standard Mac's Adaptive picture at a fast link's rate](#a-standard-macs-adaptive-picture-at-a-fast-links-rate)).
+
+On this gateway's Linux, a connection whose buffer had grown to 12.8 MB, set to
+32 KB and then to the size read back, was given 8 MB and kept a 48 KB window
+(2026-12-28). Whether that holds a host that draws with bitmap updates after its
+pipeline closes is to be checked against a Windows host.
 
 ### Licensing on a Remote Desktop Session Host
 
