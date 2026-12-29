@@ -1277,6 +1277,9 @@ impl BandwidthEstimate {
         {
             return;
         }
+        // A picture that opens a probe while another's is still open, its marker
+        // lost, closes that train and starts its own without the wait, as in
+        // Apple's viewer.
         let in_probe = if opens {
             self.probe = Some(timestamp);
             true
@@ -1320,6 +1323,7 @@ impl BandwidthEstimate {
         };
         let span = train.last.saturating_duration_since(train.first);
         let sample = train.bytes as f64 * 8.0 / span.as_secs_f64();
+        // The first train is taken whatever its length, as Apple's viewer takes it.
         if self.estimate == 0.0 {
             return self.update(sample);
         }
@@ -1422,6 +1426,8 @@ impl OneWayDelay {
         self.sent.next(timestamp);
         self.arrived.next(arrival);
         let lag = f64::from(arrival.wrapping_sub(since)) / 1000.0 - self.ticks as f64 / VIDEO_CLOCK;
+        // An average of exactly 0 stands for none yet, as in Apple's viewer, so a
+        // lag of 0 seeds them again from the next.
         if self.short == 0.0 || self.long == 0.0 {
             (self.short, self.long) = (lag, lag);
         }
