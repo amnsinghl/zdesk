@@ -714,10 +714,11 @@ request differs from Apple's viewer's in three ways:
   is held for those 5 s. A layout at the size asked for ends the ride.
 
   The owner leaving is not always announced. On a Mac with a physical display,
-  the Mac moves the session to that display within about a second (virtual Mac,
-  macOS 26.7.1, 2026-12-28), and the session asks for a display of its own at
-  its window's size, as it does after a login
-  ([A login or logout at the Mac](#a-login-or-logout-at-the-mac)). On a headless
+  the Mac moves the session to that display within about a second, with no
+  `MiscStatus` 17 (virtual Mac, macOS 26.7.1, 2026-12-28). The session asks for
+  a display of its own at its window's size, on that layout's bit 0 clear after
+  it was set: zDesk's own rule, beyond Apple's viewer, which asks again only on
+  the status ([A login or logout at the Mac](#a-login-or-logout-at-the-mac)). On a headless
   Mac mini no `MiscStatus` 17 comes, and no `MiscStatus` 5 or 6: within two
   seconds of the owner leaving the Mac sends a layout of a fresh display, a new
   id at 1920×1080 at 1x with the virtual-display bit still set, whether or not
@@ -2503,6 +2504,13 @@ logouts typed into the session (macOS 26.7.1, 2026-12-28):
 - **A new `SetDisplayConfiguration` brings a virtual display back.** It came
   about 1.5 s later, under a new id and with the flags `0x5`, and with a message
   1 behind its layout; an offer brought its stream.
+- **The Mac can reset its stream state as it moves the session.** In 2 of 10
+  logins through a gateway session, the Mac reset its record of the viewer's
+  stream after the move, and the virtual display came back with no message 1
+  behind it. Where zDesk waited for one, none came, and the session ended at the
+  stream's 10 s deadline for its ports; where an earlier zDesk offered without
+  one, the offer was answered and a message 1 followed it (virtual Mac, macOS
+  26.7.1, 2026-12-28).
 - **A logout ends the session.** No run kept a virtual display or a picture. In
   every one the session's agent closed the viewers it served as it went, and the
   connection closed about a second after the logout was confirmed, with no
@@ -2513,7 +2521,7 @@ logouts typed into the session (macOS 26.7.1, 2026-12-28):
 - **No message 1 comes after a login** until the session asks for a display:
   the login leaves the stream neither started nor waiting to start, and the
   physical display brings none. The virtual display a new configuration brings
-  back does.
+  back does, unless the Mac reset its stream state, as above.
 - **Apple's viewer asks again.** Read from its code, `MiscStatus` 17 makes a
   High Performance session send its `SetDisplayConfiguration` again, at its
   window's current size. A change of the flags' bit 0 changes only its window's
@@ -2535,18 +2543,34 @@ unlock at the Mac, the Mac waking".
   for its virtual display back and offered, and then, 2 s later, the virtual
   display it had asked for, at that size, which it offered and streamed.
 
-zDesk asks again as Apple's viewer does, on the status: the first layout after
-`MiscStatus` 17 is not its desktop, nor is one with bit 0 clear after one with
-it set, and neither is applied. The page is told the screen is
-not available, and zDesk asks for its display again at the size it had. The
+zDesk asks again as Apple's viewer does. In a High Performance session,
+`MiscStatus` 17 sends its `SetDisplayConfiguration` again at once, at the size
+it had, and the page is told the screen is not available. The layout that
+follows, the new agent's own display, is not its desktop and is not applied,
+whatever its bit 0 says, nor is one with bit 0 clear while the session waits for
+its display back, which is the Mac's second layout of its own display. The
 virtual display that comes back is a display change like any other, and without
-one within 30 s the session ends. It is offered the stream on the ports named
-at the start without waiting for a message 1, and the message 1 that comes
-with it is offered for again, after the first offer's answer.
-Run through a logout and a login on the virtual Mac, the session was moved to
-the 1280×800 display 2 s after `MiscStatus` 17, had a new 1440×900 virtual
-display about 1.5 s after the page was told, and streamed it about 1.5 s after
-that, both offers answered (macOS 26.7.1, 2026-12-28).
+one within 30 s the session ends. It is offered the stream only on a message 1,
+as Apple's viewer offers it; without one the session ends at the stream's 10 s
+deadline, as in the reset above. An `ard` session, `virtual_display = true`
+included, does not ask again, as Apple's viewer does not outside High
+Performance, and shows the display the Mac lays out.
+
+zDesk's own rule, beyond Apple's viewer: a layout with bit 0 clear after one with
+it set, with no `MiscStatus` 17 before it, also takes the session off its virtual
+display and asks for it again. The Mac moves a session riding another viewer's
+display to its physical display about 1.1 s after that viewer leaves, and sends
+no `MiscStatus` 17 (virtual Mac, macOS 26.7.1, 2026-12-28;
+[The High Performance virtual display](#the-high-performance-virtual-display)).
+Apple's viewer has no answer for that.
+
+Run through three logouts and logins on the virtual Mac, the session asked for
+its display as `MiscStatus` 17 arrived and the page was covered then. The Mac
+took the request 2 s after sending the status, with the layout of its own
+display, made the new 1440×900 virtual display about 1.5 s after that, and the
+session streamed it on the one offer made after its message 1. A session riding
+another viewer's display, whose owner left, asked for its own on the
+unannounced move and was given it (macOS 26.7.1, 2026-12-28).
 
 ### Reaching the gateway
 

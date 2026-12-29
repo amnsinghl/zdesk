@@ -2879,23 +2879,14 @@ impl MediaStream {
 
     /// The Mac moved the session to another user session's agent, at a login at
     /// the Mac, and the stream stopped. The new agent inherits no offer, so one
-    /// still unanswered is let go with the rest.
+    /// still unanswered is let go with the rest. The virtual display it makes
+    /// again is a display change like any other ([`Self::stopped`]): the Mac
+    /// names its ports for it in a message 1, and that permits its one offer.
     pub fn handed_over(&mut self) {
         self.pending = false;
         self.set_up = false;
         self.offered = None;
         self.owed = Owed::Nothing;
-    }
-
-    /// The Mac has made the session a virtual display again after moving it off
-    /// its own, at a login at the Mac: the new user session's agent took the
-    /// connection over with the stream stopped and names no ports for it, and an
-    /// offer starts its stream on the ports named at the start.
-    pub fn moved_back(&mut self) {
-        self.invited = true;
-        if matches!(self.owed, Owed::Ports(_)) {
-            self.owed = Owed::Nothing;
-        }
     }
 
     /// A picture of `size` came from the receiver for display `leg`. Each one of
@@ -2965,6 +2956,13 @@ impl MediaStream {
         self.stopped();
         self.invited = true;
         assert!(self.offer(sizes).is_some(), "no offer for {sizes:?}");
+    }
+
+    /// The Mac's message 1, noted as [`Self::on_reply`] notes it, without the
+    /// binding of its ports, which takes an address of this host's.
+    #[cfg(test)]
+    pub(crate) fn test_named(&mut self) {
+        self.named();
     }
 
     /// The Mac's report of RTCP packet type `kind` on display `leg`'s leg, as
@@ -3137,6 +3135,14 @@ impl MediaStream {
             .unwrap_or_else(|| anyhow::anyhow!("its receiver stopped"))
     }
 
+    /// The Mac named its ports (message 1), which permits one offer.
+    fn named(&mut self) {
+        self.invited = true;
+        if matches!(self.owed, Owed::Ports(_)) {
+            self.owed = Owed::Nothing;
+        }
+    }
+
     /// Act on an encoding-1010 rectangle, and say what it was ([`Replied`]).
     ///
     /// An error ends the session: the Mac refused the stream, or described one this
@@ -3159,10 +3165,7 @@ impl MediaStream {
                     videos.len(),
                     self.legs.len()
                 );
-                self.invited = true;
-                if matches!(self.owed, Owed::Ports(_)) {
-                    self.owed = Owed::Nothing;
-                }
+                self.named();
                 let down = self.offered.is_some();
                 if down {
                     log::debug!(
@@ -5814,6 +5817,34 @@ mod tests {
         // A new agent holds no stream until one is answered.
         m.handed_over();
         assert!(!m.streaming());
+    }
+
+    /// A login at the Mac hands the session to another agent, and the virtual
+    /// display that comes back is offered once, on its message 1, with the
+    /// ports owed until then.
+    #[test]
+    fn the_display_back_after_a_login_is_offered_once_on_its_message_1() {
+        let mut m = media();
+        offer_on_ports(&mut m, (1600, 1000));
+        m.handed_over();
+        assert!(!m.pending(), "the old agent's offer is let go");
+        // The virtual display back, its layout ahead of its message 1.
+        m.stopped();
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "nothing before message 1"
+        );
+        let due = m.deadline().expect("the ports are owed");
+        let unnamed = m.overdue(due).expect("overdue at the deadline");
+        assert!(unnamed.to_string().contains("named no ports"), "{unnamed}");
+
+        m.on_reply(&unhex(PORTS)).unwrap_err();
+        assert!(m.offer(&[(1600, 1000)]).is_some(), "offered on message 1");
+        assert!(m.on_reply(&unhex(ANSWER)).unwrap().answered);
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "one offer for the naming"
+        );
     }
 
     /// A refusal is an error, which ends the session as it ends Apple's viewer's.
