@@ -5,7 +5,8 @@ not confirm. The remeasurement ran on 2026-12-28, on an Apple Virtualization gue
 macOS 26.7.1 (25G241). A physical Mac mini running macOS 27.3.1 (26C91) took part where a
 second Mac was needed.
 
-The confirmed findings are in [apple-vnc-889.md](apple-vnc-889.md), each dated. Each entry
+The confirmed findings are in [apple-vnc-889.md](apple-vnc-889.md), each dated, including
+those confirmed when first checked and not rechecked since. Each entry
 here says what was claimed or seen, what the remeasurement found, and what would settle it.
 Figures that depend only on content, the machine or the network are not listed.
 
@@ -86,30 +87,6 @@ These were seen on 2026-12-28 but rest on a single setup, a few runs or an infer
 - **Combined Display at mixed densities keeps a factor of 1.0.** The Mac mini's 1920-point
   screen can't show 2720 points at actual size, so Apple's viewer fitted them (0.706). A
   wider screen is needed to check the 1.0. The Retina-viewer half was not run.
-
-## Not rechecked
-
-These keep the date they were first checked. Each needed something the remeasurement didn't
-have: a physical Mac's screen, an AirPlay receiver, a second account, eyes at the screen, a
-Windows touchpad or the Mac mini's console.
-
-| Claim | First checked | What a recheck needs |
-|---|---|---|
-| A physical display armed at 1,000,000 needs the pushes (2–9 updates/s, one-second silences) | 2026-10-02, physical Mac | a Mac with a real panel |
-| H.264 with an odd-sized side | physical Mac | a physical Mac |
-| A recorded session's strip bitrate | physical Mac | a physical Mac |
-| A High Performance session plays nothing to an AirPlay receiver | 2026-09-25, physical Mac | an AirPlay receiver |
-| Remote Management's "All users" rejects valid credentials | 2026-09-19 | turning Remote Management on |
-| A layout at a fast user switch | 2026-09-24/25, the guest | a second account |
-| Apple's viewer shows no camera pointer during the screenshot picker | 2026-10-03, macOS 26 | eyes on Apple's viewer |
-| Fingers held still mid-swipe: Apple's viewer holds the back arrow, zDesk lets it slide back | 2026-12-07 | a trackpad and eyes |
-| Zoomed text and the Dock at fractional ratios | 2026-08-23 | eyes |
-| A reconnect turns Dynamic resolution back on | by 2026-09-23 | the System Settings toggle and eyes |
-| After a headless login the layout comes twice | 2026-12-20 | the Mac mini's console |
-| A login at the headless Mac mini after FileVault is unlocked | 2026-12-12 | the Mac mini's console |
-| A Windows precision touchpad's swipe moves on both axes | 2026-12-06 | a Windows precision touchpad |
-| Chrome's back arrow stays up through coasting | 2026-12-07 | eyes |
-| Slow double-clicks, single clicks and a triple click behave as in Apple's viewer | earlier hand QA | Apple's viewer and eyes |
 
 ## Awaiting the code check
 
