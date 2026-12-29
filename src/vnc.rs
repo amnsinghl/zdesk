@@ -8639,11 +8639,18 @@ async fn rearm_after_layout(
 /// not available until the stream delivers for the display the Mac makes then,
 /// which is a display change like any other, offered the stream on the message 1
 /// that comes with it ([`MediaStream::handed_over`]). `why` says what showed the
-/// move. Nothing again while the session already waits for its display back.
-async fn hp_move_off(shared: &Shared, sink: &VideoSink, why: &str) -> anyhow::Result<()> {
+/// move. Nothing again while the session already waits for its display back,
+/// unless `handed` says a login moved it to a new agent, which inherits no
+/// request and is asked again.
+async fn hp_move_off(
+    shared: &Shared,
+    sink: &VideoSink,
+    why: &str,
+    handed: bool,
+) -> anyhow::Result<()> {
     let asked = {
         let mut d = shared.desktop.lock().unwrap();
-        if d.moved_off {
+        if d.moved_off && !handed {
             None
         } else {
             d.moved_off = true;
@@ -8679,6 +8686,7 @@ async fn hp_session_changed(shared: &Shared, sink: &VideoSink) -> anyhow::Result
             sink,
             "the Mac's user session changed, as at a login at the Mac, which moves the \
              session to the new session's own display",
+            true,
         )
         .await?;
     }
@@ -8722,7 +8730,7 @@ async fn hp_moved_off(
          of a user session changing, as when the viewer whose display it rode left",
         layout.backing.0, layout.backing.1
     );
-    hp_move_off(shared, sink, &why).await?;
+    hp_move_off(shared, sink, &why, false).await?;
     Ok(true)
 }
 
@@ -18855,6 +18863,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(desktop.lock().unwrap().hp.want, None, "asked for once");
+    }
+
+    /// A login at the Mac while the session waits for its display back after an
+    /// unannounced move hands it to a new agent, which inherits no request: the
+    /// display is asked for again.
+    #[tokio::test]
+    async fn a_login_while_waiting_after_an_unannounced_move_asks_the_new_agent() {
+        let flagged = |size: (u16, u16), flags: u32| {
+            let mut wire = layout_payload(None, &[(9, size, size, 0x01)]);
+            wire[2 + 0x0e..2 + 0x12].copy_from_slice(&flags.to_be_bytes());
+            wire
+        };
+        let (uplink, _sent) = test_uplink();
+        let (sink, _rx) = test_sink();
+        let desktop = shared_desktop((1600, 1000), None, None);
+        desktop.lock().unwrap().media_stream = true;
+        let addr = "127.0.0.1:5900".parse().unwrap();
+        let receive = vnc_apple_media::Receive::Hevc { strips: true };
+        let media: SharedMedia = Arc::new(std::sync::Mutex::new(
+            MediaStream::new(vnc_apple_media::Route::direct(addr, addr), receive, 1).0,
+        ));
+        let shared = Shared {
+            media: Some(Arc::clone(&media)),
+            ..test_shared(uplink, Arc::clone(&desktop), test_shadow((1600, 1000)))
+        };
+        read_display_layout(
+            &mut flagged((1600, 1000), 0x5).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+        read_display_layout(
+            &mut flagged((1280, 800), 0x4).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+        let points = {
+            let mut d = desktop.lock().unwrap();
+            assert!(d.moved_off, "moved off unannounced");
+            let points = d.hp.want.take().expect("asked of the old agent");
+            d.hp.phase = HpPhase::InFlight(points);
+            d.hp.since = Some(tokio::time::Instant::now());
+            points
+        };
+
+        hp_session_changed(&shared, &sink).await.unwrap();
+        let d = desktop.lock().unwrap();
+        assert_eq!(
+            d.hp.phase,
+            HpPhase::Idle,
+            "the old agent's request is let go"
+        );
+        assert_eq!(d.hp.want, Some(points), "and asked of the new agent");
     }
 
     /// A session that asked for two virtual displays shows one of the two the

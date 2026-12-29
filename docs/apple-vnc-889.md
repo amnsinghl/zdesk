@@ -2570,7 +2570,13 @@ took the request 2 s after sending the status, with the layout of its own
 display, made the new 1440×900 virtual display about 1.5 s after that, and the
 session streamed it on the one offer made after its message 1. A session riding
 another viewer's display, whose owner left, asked for its own on the
-unannounced move and was given it (macOS 26.7.1, 2026-12-28).
+unannounced move and was given it (macOS 26.7.1, 2026-12-28). A login while the
+session waits for its display back moves it to a new agent, which inherits no
+request, so the status asks for the display again.
+
+This rule was not measured on a physical Mac. Whether a headless Mac mini sends
+the message 1 for the display back is not known: its readings above were taken
+while zDesk offered without one.
 
 ### Reaching the gateway
 
