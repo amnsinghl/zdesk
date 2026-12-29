@@ -866,18 +866,16 @@ struct DesktopState {
 }
 
 /// How long a resize may go unanswered before it is given up on. Not a pacing
-/// timeout: the Mac reads no client message while it is still writing an update,
-/// so a gateway that drains a 2x repaint slowly leaves a request unread for tens
-/// of seconds, and a second request overlapping the first is what crashes its
-/// agent. This only keeps a lost answer from pinning
-/// the cover and every later resize for the rest of the session.
+/// timeout: no second request goes out while one is outstanding, and this only
+/// keeps a lost answer from pinning the cover and every later resize for the
+/// rest of the session. A request without a stream of its own left unanswered
+/// this long starts the ride ([`HpResize::riding`]).
 const HP_RESIZE_STUCK: Duration = Duration::from_secs(30);
 /// How long a session riding another viewer's display waits for the answer to
 /// a request it sends anyway, with the picture held to [`HP_HOLD_REQUEST`]
 /// throughout ([`HpResize::riding`]). Short: while the owner's stream runs the
 /// Mac ignores the request, and the picture stays held for all of this. The
-/// Mac answered within about 2 s whenever it answered, and the hold leaves it
-/// no large update to write first, so it reads the request at once.
+/// Mac answered in about 1.5 s whenever it answered at all.
 const HP_RIDE_RETRY: Duration = Duration::from_secs(5);
 /// How long a High Performance density report waits for the window's viewport
 /// report. A window moved onto a screen of another density changes both, and
@@ -2291,11 +2289,10 @@ impl DisplayState {
 }
 
 /// How long a `SetServerScaling` is taken to be on its way. `screensharingd`
-/// answers one alone in the same millisecond (its log's `set scaling to` and
-/// `encode display info2` lines), but one queued behind a display switch waits
-/// for the switch: 3 s measured, switching to a virtual display just created.
-/// One unanswered this long was ignored, and a request repeated early is only
-/// a duplicate.
+/// handles one at once, and its answer came within milliseconds to a fraction
+/// of a second, behind a display switch sent just before it too. One
+/// unanswered this long was ignored, and a request repeated early is only a
+/// duplicate.
 const APPLE_SCALE_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
 
 type SharedDisplay = Arc<std::sync::Mutex<DisplayState>>;
@@ -3858,11 +3855,10 @@ async fn await_rekey<R: AsyncRead + Unpin>(
             }
             // Bell. Nothing to ring, and no reason to end the session over it.
             2 => {}
-            // Apple's MiscStatus (0x14): the Mac can send a pasteboard status
-            // notification in the cleartext window after AutoPasteboard(start)
-            // but before the rekey arrives. This happens after a server restart
-            // when the Mac has stale clipboard state from the previous session.
-            // Read and discard the body (u8 padding + u16 len + body).
+            // Apple's MiscStatus (0x14): one in the cleartext window, between
+            // AutoPasteboard(start) and the rekey, was once reported after a
+            // server restart and has not been seen since. Read and discard the
+            // body (u8 padding + u16 len + body) should one come.
             0x14 => {
                 reader.read_u8().await?; // padding
                 let len = reader.read_u16().await?;
@@ -5155,8 +5151,7 @@ fn uncover(shared: &Shared, sink: &VideoSink) {
 /// Say the media stream carries the picture once every display shown has had one
 /// from it: the canvas's, and a second display's in its tab while one is open.
 /// Pixel polling and the armed region narrow to [`HP_HOLD_REQUEST`] from then,
-/// or the Mac would go on pushing ZRLE for every change on screen — and it reads
-/// nothing from this side while it writes.
+/// or the Mac would go on pushing ZRLE for every change on screen.
 async fn stream_carries(shared: &Shared) -> anyhow::Result<()> {
     let carried = {
         let mut d = shared.desktop.lock().unwrap();
@@ -8236,8 +8231,8 @@ async fn hp_select(shared: &Shared, id: u32, sink: &VideoSink) -> anyhow::Result
 /// And the server's *arming* has been dropped — a layout is emitted at a login, a
 /// lock and a fast-user-switch as well as at a real geometry change, and after any
 /// of them the server stops sending on its own. Not re-arming does not look like an
-/// error: the desktop keeps painting and the pointer silently freezes on whatever
-/// shape it last had.
+/// error: the server sends neither pixels nor cursor shapes from then on, only its
+/// heartbeat (`MiscStatus` 4), while the screen and the pointer go on changing.
 async fn read_display_layout<R: AsyncRead + Unpin>(
     reader: &mut R,
     shared: &Shared,
@@ -8699,7 +8694,7 @@ async fn hp_moved_off(
 /// server is tuned for: an X11 desktop asked for a distance in pulses it spends
 /// a notch apiece on scrolls in lurches.
 ///
-/// A Mac's pulse is worth about two pixels and has no horizontal axis, but
+/// A Mac's pulse is worth one point and has no horizontal axis, but
 /// Apple's protocol has a scroll message of its own, which Screen Sharing.app
 /// sends for its trackpad: an Apple subtype is sent the distance in it
 /// ([`vnc_apple::scroll_wheel`]), on both axes, whatever unit the delta came
@@ -9279,7 +9274,7 @@ fn translate_input(
                 return vec![wlshare_proto::scroll::scroll(px as i16, py as i16).to_vec()];
             }
             // A Mac is sent the distance too, on both axes, in Apple's own
-            // scroll message: its wheel bits buy two pixels a pulse and have no
+            // scroll message: its wheel bits buy one point a pulse and have no
             // horizontal axis. See docs/apple-vnc-889.md, "A Mac scrolls by a
             // distance".
             // A glide's scrolls go in a gesture, which a wheel's ends.
@@ -9521,7 +9516,7 @@ fn set_encodings(encodings: &[i32]) -> Vec<u8> {
 /// ([`vnc_apple::PUSH_PAUSED`]), then at the session's own interval again. Apple's
 /// viewer does the same while its window is minimised, covered or hidden, and
 /// nothing more: no request goes with either, and the Mac pushes what changed
-/// on its own some seconds after it is armed again. A High Performance session's
+/// on its own some time after it is armed again, when its sender next wakes. A High Performance session's
 /// picture is its media stream, which this would not touch, and its pushes are of
 /// one pixel, so it is left alone, and so is every session that is not a Mac's.
 /// Before the first arming the pause is only recorded, for that arming to carry.
@@ -16749,11 +16744,11 @@ mod tests {
         reader.await.unwrap();
     }
 
-    /// The circle a busy Mac closed, with the server's half of it held still: input
+    /// A server that is not reading, its half of the socket held still: input
     /// the server has not read fills its socket, and the loop must go on reading
     /// pixels anyway — asking for the next update behind that input rather than
-    /// waiting, with the uplink held, for a server that reads nothing until it has
-    /// been read from.
+    /// waiting, with the uplink held, for a server that may read nothing until it
+    /// has been read from.
     #[tokio::test]
     async fn a_server_that_is_not_reading_is_still_read_from() {
         // Sixteen bytes of socket, and nobody reading the other end of it.
@@ -19185,8 +19180,9 @@ mod tests {
 
     /// A layout does three things, and the third is the one that is easy to miss:
     /// it resizes, it reports the screens, and it re-arms the server. Without the
-    /// re-arm the desktop keeps painting and only the pointer silently freezes, so
-    /// nothing else here would catch its absence.
+    /// re-arm the server sends no pixels and no cursor shapes, only its heartbeat
+    /// (`MiscStatus` 4), and the session raises no error, so nothing else here
+    /// would catch its absence.
     #[tokio::test]
     async fn a_display_layout_resizes_reports_and_re_arms() {
         let (uplink, sent) = test_uplink();

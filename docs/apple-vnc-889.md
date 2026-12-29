@@ -1847,10 +1847,13 @@ the screen configuration it already holds. zDesk also waits until the current
 display's layout is known and no display change or earlier offer is
 outstanding.
 
-**One offer at a time.** zDesk has one offer out at a time, and sends no display
-change while an offer is unanswered: two offers close together were each
-answered on the virtual Mac (macOS 26.7.1, 2026-12-28), and what a second one
-sent while the first one's capture was starting does to the Mac is
+**One offer at a time.** zDesk has one offer out at a time, as Apple's viewer
+does, and sends no display change while an offer is unanswered. Apple's viewer
+offers once per message 1 and never before the previous offer is answered
+(Apple's viewer on the Mac mini, macOS 27.3.1, viewing the virtual Mac,
+2026-12-28). Two offers close together were each answered on the virtual Mac
+(macOS 26.7.1, 2026-12-28); what a second one sent while the first one's
+capture was starting does to the Mac is
 [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). An offer left
 unanswered ends the session with the other failures (see [Liveness](#the-stream)).
 

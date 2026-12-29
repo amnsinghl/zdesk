@@ -22,11 +22,11 @@
 // - The sound: `AudioDecoder.isConfigSupported`, then a real decode of one of the
 //   Mac's own units in each form it says yes to. No codec string names AAC-ELD to both
 //   Chrome and Safari — both refuse `mp4a.40.39` — so both are asked for AAC's
-//   `mp4a.40.2`, and they need the AudioSpecificConfig differently: Chrome as it is,
-//   Safari inside an MPEG-4 ES_Descriptor, since the CoreAudio call WebKit reads it
-//   with refuses a bare one and WebKit then decodes as AAC-LC without it. Both say
-//   yes to both forms, so a yes only narrows the forms worth decoding and decoding
-//   picks one.
+//   `mp4a.40.2`. Chrome 159 and Safari 27 both decode the AudioSpecificConfig as it
+//   is and fail it inside an MPEG-4 ES_Descriptor; the bare form is tried first, and
+//   the ES_Descriptor after it. Every browser says yes to both forms, the one it
+//   cannot decode included, so a yes only narrows the forms worth decoding and
+//   decoding picks one.
 //
 // The picture's answer is the browser's own decoder's and nothing else's. A
 // picture it refuses is decoded by the page instead, in its software HEVC decoder,
@@ -74,8 +74,8 @@ let attemptTimeoutMs = 2000;
 /**
  * An AudioSpecificConfig inside an MPEG-4 ES_Descriptor (ISO/IEC 14496-1): ES_ID 1,
  * and a DecoderConfigDescriptor for MPEG-4 audio (0x40, an audio stream) whose
- * DecoderSpecificInfo is `config`. What CoreAudio's `kAudioFormatProperty_FormatInfo`
- * reads an AAC configuration from.
+ * DecoderSpecificInfo is `config`. The second form tried: Chrome 159 and Safari 27
+ * both fail it, and decode the bare configuration.
  */
 export function esDescriptor(config: Uint8Array): Uint8Array {
   const specific = [0x05, config.length, ...config];

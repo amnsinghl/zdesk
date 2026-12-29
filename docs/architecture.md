@@ -1386,8 +1386,12 @@ screen moves, and a screen with little movement comes far under the target
 ([Rate control](apple-vnc-889.md#rate-control)); this is automatic media-stream
 behavior, not Standard mode's **Adaptive** quality choice. The gateway offers
 Apple's bitrate entries and sends the rate reports Apple's viewer sends, every
-50 ms, with the one-way delay of the picture packets reaching it, so the Mac
-walks its encoder between those bounds by the link between it and the gateway.
+50 ms, with the one-way delay of the picture packets reaching it, no loss and a
+bandwidth estimate that never binds. Of the three things that lower the Mac's
+target, a delay that holds or grows, the bandwidth estimate and a bursty loss,
+only the delay is the gateway's to report, so the Mac walks its encoder between
+those bounds by the link between it and the gateway. A delay that slowly falls,
+which is what a queue standing at a full bottleneck reads as, lowers nothing.
 That is the only walk a passed stream has. Unlike wlshare's
 stream, which walks its quality and frame rate by the fence round trip to the browser, the
 delay the Mac hears ends at the gateway: nothing reports the browser's queue
@@ -1412,10 +1416,10 @@ Two controls with similar names therefore remain separate:
   the Mac announces, a 3840×2160 display's `hev1.4.10.H153.BE.8`
   ([The stream](apple-vnc-889.md#the-stream)). For the sound it decodes one of
   the Mac's own units, because no question answers it: Chrome and Safari both
-  refuse `mp4a.40.39`, both decode AAC-ELD as `mp4a.40.2`, and they need the
-  AudioSpecificConfig in different forms — Chrome as it is, Safari inside an MPEG-4
-  ES_Descriptor — while both browsers' `isConfigSupported` say yes to the form they
-  cannot decode ([The sound](apple-vnc-889.md#the-sound)). The page asks
+  refuse `mp4a.40.39`, both decode AAC-ELD as `mp4a.40.2` with the bare
+  AudioSpecificConfig and fail it inside an MPEG-4 ES_Descriptor, while every
+  browser's `isConfigSupported` says yes to the form it cannot decode
+  ([The sound](apple-vnc-889.md#the-sound)). The page asks
   `isConfigSupported` about the bare form, then the ES_Descriptor, decodes the unit
   in each it says yes to, and keeps the first that produced sound. The picture
   answer is the browser's own decoder's, a definite "yes" or not, and is what
@@ -1547,7 +1551,7 @@ Two controls with similar names therefore remain separate:
   say, and nothing in a strip says it: the read loop's queue holds a strip until
   the next unit comes, the frame's fourth strip being its last at once, or 8 ms
   pass with none: the Mac codes a frame's strips one after another, and they
-  arrived up to 7 ms apart. The page
+  come in order, strip 0 to strip 3. The page
   cannot make that wait itself: its paint worker draws one batch at a time, so
   a draw that waited for the next strip would hold that strip back, and each
   strip would be shown alone. The browser's own
@@ -1557,7 +1561,8 @@ Two controls with similar names therefore remain separate:
   at the display's last row (`paintStrips` in `frontend/src/framePainter.ts`).
 - **A restart is an IDR from the Mac.** A reattach and the browser's
   own decoder failing each reset the render, and the gateway asks the Mac for an
-  IDR with a PLI, which it answers within tens of milliseconds; until the IDR
+  IDR with a PLI, which it answers with the next frame its capture hands the
+  encoder, on a still screen at the screen's next change; until the IDR
   arrives the units still predicted from the old picture are dropped. A unit the
   read loop drops — one of another display, or one that comes while a resize
   holds the display — restarts the chain the same way, and a unit held back for a
@@ -1653,9 +1658,9 @@ Safari on a Mac.
   Mac's. A set that already says it, or that the gateway cannot read, passes as
   it came.
 - **A restart is an IDR, by a PLI alone.** The Mac answers a PLI with an IDR
-  within tens of milliseconds, as it does for the HEVC, and drops one that comes
-  within a second of its last keyframe, so the request is made again until the
-  IDR comes. No picture is acknowledged and no refresh asked for.
+  in the next frame its capture hands the encoder, as it does for the HEVC, and
+  drops one that comes within 1 s of the last request it accepted, so the
+  request is made again until the IDR comes. No picture is acknowledged and no refresh asked for.
 - **An odd side is asked for a pixel shorter.** A physical Mac sends no
   picture of a whole H.264 picture with an odd side: macwork, asked for
   1864×983 and for 1863×982, ran the stream with its reports saying it had sent
@@ -2372,8 +2377,9 @@ at 4:4:4 in another:
   bitmap path the host's updates are decoded here and its socket is read at the
   gateway's own speed: it adapts to the gateway, and the tiles follow the
   browser's painting.
-- **A Mac** walks its HEVC or H.264 by the one-way delay to the gateway, which on
-  a LAN is never behind. A browser that falls behind fills the gateway's queue,
+- **A Mac** walks its HEVC or H.264 down by a one-way delay to the gateway that
+  holds or grows, which on a LAN is never behind; one that slowly falls, as a
+  queue standing at a bottleneck reads, lowers nothing. A browser that falls behind fills the gateway's queue,
   which drops to the next IDR and asks the Mac for one. A still screen comes far
   under the Mac's target, so a slow link carries it, and falls behind one with
   much motion. An `ard` target in Standard mode does not fall behind there, but
@@ -3985,7 +3991,7 @@ an ordinary `AsyncRead` and a per-message sink; `src/vnc_apple.rs` is the messag
 and payload layer above it. The Mac reads the pointer mask positionally on this
 revision, so right and middle swap bits for both subtypes. A press or release goes
 in Apple's encrypted input event with the browser's click count, so the Mac never
-chains clicks by its own login-time double-click interval (see
+chains clicks by the double-click interval its agent read when it started (see
 [A click carries its count](apple-vnc-889.md#a-click-carries-its-count)).
 
 **High Performance mode is a virtual-display mode.** (So, unofficially, is `ard`
