@@ -1215,7 +1215,10 @@ clicks, keys and display changes unread is
 it did not: a gateway sending its tiles while held to 15% of a core, and a
 session passing the Adaptive picture to a page held to 300 kbit/s, had their
 input read as it came while a full-window animation played and the Mac's send
-queue backed up (macOS 26.7.1, 2026-12-28). A Standard session passing the
+queue backed up (macOS 26.7.1, 2026-12-28). Nor on the Mac mini: the pointer
+moved 60 times a second through full-screen noise in Adaptive and Full, with the
+browser's link or the Mac's held to 20, 5 and 1 Mbit/s, and the Mac never had
+more than 34 bytes of it unread (macOS 27.3.1, 2026-12-28). A Standard session passing the
 Adaptive picture decodes none of it, so the gateway only forwards, and the
 page's link is what holds the connection. Apple's viewer in High Performance
 mode takes the picture from the media stream (encoding `0x3f2`), and the
@@ -1561,6 +1564,12 @@ and then still (macOS 26.7.1, 2026-12-28).
 - **A full update costs the same on any link.** The precisions did not change
   with the rate. What a slow link changes is how many updates there are and
   when the refinement comes.
+- **A physical Mac does the same, whichever link is slow.** Through zDesk to the
+  Mac mini's 1920×1080 panel, full-screen noise, with either the browser's link
+  or the Mac's held to 20, 5 and 1 Mbit/s, the Mac sent what the slower link
+  carried and no more, and each update was the same size at every rate, about
+  370 KB: 7 updates a second at 20 Mbit/s, under 2 at 5 and one every 3 s at 1
+  (macOS 27.3.1, 2026-12-28).
 - **Through zDesk, paced by a browser's painting,** the same: behind a
   300 kbit/s browser, a screen in constant motion came as a small fraction of
   the updates the same screen came as read freely, full ones with their
@@ -1588,7 +1597,13 @@ virtual Mac sent, on its physical display and on a virtual one across a resize.
   new size went on inflating where the old size's left the stream (virtual Mac,
   macOS 26.7.1, 2026-12-28, as every point of this list).
 - **Nothing in it adapts to the link.** zlib is lossless, so the Mac has nothing
-  to make coarser: a slow connection takes the same bytes later.
+  to make coarser: a slow connection takes the same bytes later. Through zDesk to
+  the Mac mini's 1920×1080 panel, an update of full-screen noise was about 8 MB,
+  and with the Mac's link held to 5 Mbit/s updates came up to 10 s apart; at
+  1 Mbit/s none had come after 20 s of a still screen. A browser's slow link
+  does not reach the Mac: the gateway reads the Mac as any VNC server, and it
+  sent its 22 MB a second whatever the browser took (macOS 27.3.1,
+  2026-12-28).
 
 ### The numbers, in both forms
 
