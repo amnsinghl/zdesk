@@ -1,12 +1,16 @@
 # Apple RFB 003.889, as measured
 
 How a Mac's Screen Sharing behaves on the wire, as far as zDesk depends on it.
-None of this is documented by Apple. It was measured against macOS 26.5–26.6
-Apple Virtualization guests between July and September 2026, and read from the
-binaries those guests ship where the wire could not show a server's rules. A
-macOS update is free to invalidate any of it.
+None of this is documented by Apple. It was measured on Apple Virtualization
+guests and on physical Macs through 2026, and read from the binaries those guests
+ship where the wire could not show a server's rules. Most of it was measured
+again on 2026-12-28 on macOS 26.7.1, and each figure gives the Mac and the date
+it was measured on: "the virtual Mac" is an Apple Virtualization guest, "the Mac
+mini" a headless one. A macOS update is free to invalidate any of it.
 
-This document states behaviour and the rules zDesk follows because of it.
+This document states behaviour and the rules zDesk follows because of it. What a
+remeasurement could not confirm is not stated here: it is listed in
+[Unconfirmed findings](apple-vnc-889-unconfirmed.md).
 
 The implementation is `src/vnc_record.rs` (the 003.889 record layer),
 `src/vnc_apple.rs` (Apple's messages and encodings), `src/vnc_apple_media.rs`
@@ -32,7 +36,8 @@ picture and sound — the Mac's own, none — and takes the display from the oth
 `SetDisplayConfiguration` at setup and on every resize, with no media stream
 offered. Apple's viewer never offers a virtual display without the stream, so
 nothing but zDesk exercises the Mac's side of this combination. It was tested
-against macOS 26 only, and a macOS update is free to break it while leaving both
+against macOS 26.7.1, and against macOS 27.3.1 only riding another viewer's
+display (2026-12-28), and a macOS update is free to break it while leaving both
 official modes alone.
 
 ## Summary
@@ -40,7 +45,7 @@ official modes alone.
 | | |
 |---|---|
 | Two subtypes | Both speak RFB 003.889 with an encrypted record layer, as Apple's viewer answers every Mac. `subtype = "ard"` is Standard mode, sharing the Mac's physical displays at a fixed size. `ard-high-performance` is High Performance mode, sharing one virtual display the Mac creates at the size the client asks for, or two. |
-| Density | A virtual display is asked for at 1x or 2x only; a fractional ratio is not rounded and produces a zoomed desktop. Standard mode is scaled by the Mac to the browser's density, and a mixed-density Combined Display view is composed at its points as Apple's viewer composes it: by the gateway for a 1x browser, by the browser for a 2x one. |
+| Density | A virtual display is asked for at 1x or 2x only; a fractional ratio comes back as a 2x display of the points asked for. Standard mode is scaled by the Mac to the browser's density, and a mixed-density Combined Display view is composed at its points as Apple's viewer composes it: by the gateway for a 1x browser, by the browser for a 2x one. |
 | Picture and sound | `ard` inflates the Mac's Full quality and sends it as the gateway's tiles, or passes the Mac's own Adaptive picture where that was chosen, and carries no sound: Standard mode never touches the Mac's sound output. `ard-high-performance` takes both from the media stream, as Apple's viewer does — HEVC and AAC-ELD over SRTP. Its ZRLE rectangles are stepped over unread and never shown, so nothing of them is decoded: until the stream is up and across display changes the page says the screen is not available and sends the Mac no input. |
 | Not implemented | Apple's fixed resolution presets; authentication types other than 30. |
 
@@ -49,13 +54,15 @@ official modes alone.
 Rule out the Mac's Remote Management permissions before treating an
 authentication failure as a protocol fault. When the account lacks permission,
 the type-30 exchange completes before the Mac refuses, exactly as it does for a
-wrong password. Both Apple subtypes then report
-`VNC authentication failed: the Mac refused the login (result 1)`, which does not
-tell the two causes apart. The Mac sends no reason with the refusal (see
+wrong password: an account taken off Screen Sharing's access list got the same
+`result 1`, with no reason and the connection left open, and the Mac logged both
+the same way (virtual Mac, macOS 26.7.1, 2026-12-28). Both Apple subtypes then
+report `VNC authentication failed: the Mac refused the login (result 1)`, which
+does not tell the two causes apart, and nor does how long the refusal took (see
 [Other login types](#other-login-types)).
 
 Remote Management's default **All users** setting rejects valid account
-credentials. Add the account to the per-user access list and grant at least
+credentials (2026-09-19). Add the account to the per-user access list and grant at least
 **Observe** and **Control** (the Mac records this as `ARD_AllLocalUsers = 0` in
 `/Library/Preferences/com.apple.RemoteManagement`). Configure it under System
 Settings → General → Sharing → Remote Management (ⓘ) → the account, or over SSH:
@@ -136,8 +143,9 @@ Both modes connect the same way until the record layer is up.
    `003.003` to a server that is not a Mac.
 2. **Type 30.** A Diffie-Hellman exchange. The Mac sends a `u16` generator, a
    `u16` key length, the prime and its public key; macOS 26 sends RFC 5054's
-   4096-bit prime with generator 5, so both keys are 512 bytes, not the 1024-bit
-   group with generator 2 a published description gives. Apple's viewer takes key
+   4096-bit prime with generator 5, so both keys are 512 bytes (virtual Mac,
+   macOS 26.7.1, 2026-12-28), not the 1024-bit group with generator 2 a published
+   description gives. Apple's viewer takes key
    lengths from 64 to 1024 bytes and refuses any other; zDesk takes the same.
    The viewer answers with
    the 128-byte credential block (username at 0, password at 64), then its public
@@ -179,14 +187,22 @@ only the list and type 30 were measured.
   on, or before the Mac's first setup has finished;
 - 35 (Kerberos), when the Mac can do Kerberos and a preference does not disable it.
 
-The test Mac sent `04 1e 21 24 23`: 30, 33, 36 and 35. A Remote Management
+The virtual Mac sent `04 1e 21 24 23`: 30, 33, 36 and 35 (macOS 26.7.1,
+2026-12-28). A Remote Management
 preference can replace the list with one type, and a connection the Mac was told
 to expect gets 34 alone. The Mac refuses a type it did not list.
 
 **The result.** On success the Mac sends SecurityResult `u32` 0. A refusal is the
 `u32` alone: the Mac sends its reason string only to an RFB 3.8 viewer. The Mac
-then left the connection open for the 90 s a test waited; its code closes it
-when the viewer next writes.
+then left the connection open for the 90 s a test waited (virtual Mac, macOS
+26.7.1, 2026-12-28); its code closes it when the viewer next writes.
+
+**The delay.** The Mac holds every refusal back, the longer the more times the
+same viewer has failed: 1 s, and 1.5 s more for each earlier failure, less the
+time the check itself took, and longer while several viewers are failing at
+once. Three refusals in a row came about 1.2, 2.7 and 4.2 s after the
+credentials, whether the password was wrong or the account lacked access
+(virtual Mac, macOS 26.7.1, 2026-12-28).
 
 **Each type**:
 - **31 and 32** run type 30's exchange, but the Mac ignores the name and password
@@ -253,8 +269,8 @@ UTF-8 name: a zero `u16`, a `u32` of server flags, a 16-byte capability bitmap,
 the name. Read as a name, it prints as mojibake.
 
 The bitmap lists the client message types the Mac accepts, one bit each, most
-significant bit first: type `t` is bit `7 − t % 8` of byte `t / 8`. The measured
-Mac sends `bf f6 e7 2f ec` and zeros, which lists `SetDisplayConfiguration`
+significant bit first: type `t` is bit `7 − t % 8` of byte `t / 8`. The virtual
+Mac sends `bf f6 e7 2f ec` and zeros (macOS 26.7.1, 2026-12-28), which lists `SetDisplayConfiguration`
 (`0x1d`), the media stream's `0x1c`, `SetEncryption` (`0x12`) and `ViewerInfo`
 (`0x21`) among others. Apple's viewer offers High Performance only to a Mac that
 lists `0x1d`, and `ard-high-performance` refuses the session on one that does not
@@ -269,13 +285,14 @@ The flags:
 | `0x04` | A session-select block follows (only when the client set `0x40`). |
 | `0x08` | Screen capture is not permitted. |
 | `0x10` | Set in the extended ServerInit. |
-| bits 5+ | The maximum number of virtual displays (2). |
+| bits 5+ | The maximum number of virtual displays: 2 on the virtual Mac and the Mac mini, flags `0x52` (2026-12-28). |
 
 ### Which encodings make the Mac report its displays
 
 The Mac reports its screens according to which of two encodings the client's
 `SetEncodings` lists. Order and duplicates make no difference, and every
-`SetEncodings` that lists `DisplayInfo` produces another report.
+`SetEncodings` that lists `DisplayInfo` produces another report (virtual Mac,
+macOS 26.7.1, 2026-12-28).
 
 | `SetEncodings` lists | the Mac sends |
 |---|---|
@@ -308,9 +325,9 @@ AES-128-CBC( u16 body_len || body || filler || 20-byte integrity )
 - **Integrity.** `SHA1(u32_be(seq) || the plaintext before it)`, with an
   independent sequence counter per direction starting at 0.
 
-A message can span records: a full-screen zlib rectangle is about 400 KB
-against a record ceiling of 65,520 bytes, so records are reassembled by
-concatenation, never read one message per record. zDesk frames its own messages
+A message can span records: a full-screen zlib rectangle runs to many times a
+record's ceiling of 65,520 bytes (virtual Mac, macOS 26.7.1, 2026-12-28), so
+records are reassembled by concatenation, never read one message per record. zDesk frames its own messages
 the same way: a pasteboard archive past one record's 65,498-byte body goes out as
 full records and then the rest.
 
@@ -333,9 +350,9 @@ words:
 
 A published description reads the two commands as start and stop.
 
-The Mac may send a `MiscStatus` in the cleartext window between `SetEncryption`
-and the rekey, notably after a server restart with stale clipboard state; the
-client must step over it.
+zDesk steps over a `MiscStatus` that comes in the cleartext window between
+`SetEncryption` and the rekey. Whether a Mac sends one there is
+[not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced).
 
 **ZRLE** (`0x10`) is standard RFB: one deflate stream for the life of the
 connection, each rectangle a `u32` length and a chunk of it holding 64×64 tiles,
@@ -343,17 +360,8 @@ each raw, run-length encoded, palettised or both, with three-byte CPIXELs in the
 pixel format `SetPixelFormat` asks for. The Mac encodes it whenever it is the first
 of zlib, ZRLE and its own codecs listed.
 
-The Mac's tiles are 64×64 device pixels at any density, and every one is raw
-(subencoding 0): the deflate stream is all the compression it applies. Tiles
-start at each rectangle's own origin, and the rectangles fall on no grid; at 2x
-their edges are even. Measured on the virtual Mac under macOS 26, in Standard
-mode on a 1x and a 2x physical display, the 2x one also scaled by the Mac to a
-1x client, and on a virtual display at 1x and 2x: 894 rectangles and 24,532
-tiles, every rectangle inflating to exactly its 64-pixel tiles and no other
-edge.
-
 **zlib** (`0x06`), listed only for Full quality, is the same stream holding raw
-`w × h × 4` pixels. On a static desktop it measured roughly 50:1, in either mode.
+`w × h × 4` pixels.
 
 **The cursor cache** (`0x450`) stores a shape when its compressed length is nonzero
 and selects a stored one when it is zero. A shape is a `w·h·4` BGRA pixmap followed
@@ -364,19 +372,24 @@ one can be skipped without disturbing the next or the framebuffer's stream.
 tool that takes over the screen to let the user pick something gives the Mac's
 own cursor a new shape, and a remote session keeps showing the shape from before
 it. The tool itself still works: clicks and moves go in as usual. Apple's own
-viewer does the same, so this is not a zDesk fault and there is nothing to fix.
+viewer does the same (Apple's viewer on a physical Mac viewing the virtual Mac,
+macOS 26, 2026-10-03), so this is not a zDesk fault and there is nothing to fix.
 
 The cause is on the Mac. Its cursor changes as soon as the tool starts, but it
-sends no cursor shape while the tool is up. The new shape goes out only when the
-tool ends, after `MiscStatus` 12, with the ordinary shape right behind it. The
-Mac re-reads its cursor when it sees the mouse move, and by all appearances such
-a tool keeps those moves to itself. Nothing a viewer sends makes the Mac send the
-shape sooner. Cursors that change on hover, such as the hand over a link, are
+sends no cursor shape while the tool is up, though the pointer moves. The new
+shape goes out only when the tool ends, after `MiscStatus` 12, with the ordinary
+shape right behind it (virtual Mac, macOS 26.7.1, 2026-12-28). The Mac re-reads
+its cursor when it sees the mouse move, and by all appearances such a tool keeps
+those moves to itself. Nothing a viewer sends makes the Mac send the shape
+sooner. Cursors that change on hover, such as the hand over a link, are
 unaffected.
 
-Seen so far with the camera of Shift-Command-4's window selection and of
-QuickTime's screen recording. For another tool, check Apple's viewer first: if
-the cursor stays the same there too, it is this.
+Seen so far with the camera of Shift-Command-4's window selection (virtual Mac,
+macOS 26.7.1, 2026-12-28) and of QuickTime's screen recording (virtual Mac,
+macOS 26, 2026-10-03). The screenshot toolbar's own recording selection is not
+one of them: cursor shapes came while it was up (virtual Mac, macOS 26.7.1,
+2026-12-28). For another tool, check Apple's viewer first: if the cursor stays
+the same there too, it is this.
 
 ## Displays
 
@@ -384,11 +397,24 @@ the cursor stays the same there too, it is this.
 
 `AppleDisplayLayout` (`0x451`) is how the Mac says which screens it has, which one
 it is sending, and at what size. It arrives whenever that changes — including at
-every login, lock and user switch — as a one-rectangle framebuffer update.
+every login and lock (virtual Mac, macOS 26.7.1, 2026-12-28) and user switch
+(virtual Mac, macOS 26, 2026-09-24 to 2026-09-25) — as a one-rectangle framebuffer update. A
+Control-Command-Q lock and its unlock bring a layout of the same display, its
+flags unchanged.
 
-**Arming.** A layout drops the Mac's update arming. The client must re-send
-`AutoFrameBufferUpdate` after each one, or the pointer silently stops updating
-while the desktop keeps painting.
+**Arming.** A layout drops the Mac's update arming. The client must re-send `AutoFrameBufferUpdate`
+after each one, or the Mac sends neither pixels nor cursor shapes from then on,
+only its heartbeat, while the screen and the pointer go on changing. A client
+that also polls with incremental requests keeps getting both (virtual Mac, macOS
+26.7.1, 2026-12-28).
+
+**A physical display is captured only once armed.** On the physical display, a
+Standard session that asks with `FramebufferUpdateRequest`s and never sends
+`AutoFrameBufferUpdate` gets every update all black: for an Apple viewer the Mac
+starts capturing the screen only when it is armed. Armed at 0 after the layout,
+the same session got the desktop. A virtual display asked for with
+`SetDisplayConfiguration` drew without arming (virtual Mac, macOS 26.7.1,
+2026-12-28). zDesk arms at every layout.
 
 **The layout is authoritative.** zDesk moves a display selection's checkmark
 only when a layout confirms it.
@@ -408,7 +434,7 @@ The header, after that prefix:
 | `+0x02` | `u16` × 2: the whole desktop's size in points |
 | `+0x06` | `u16` × 2: the framebuffer's size in pixels, which changes with the selection |
 | `+0x0a` | `u32`: the screen being sent, or `0xffffffff` for all of them |
-| `+0x0e` | `u32` flags: bit 0 the session is on a virtual display, or off console, or on a headless Mac's frame buffer, bit 1 the viewer may switch it between virtual and physical, bit 2 on console, bit 3 the login window's lock screen, bit 4 at the login window. High Performance sends `0x5`, and `0x15` at the login window; Standard sends `0x4`. |
+| `+0x0e` | `u32` flags: bit 0 the session is on a virtual display, or off console, or on a headless Mac's frame buffer, bit 1 the viewer may switch it between virtual and physical, bit 2 on console, bit 3 the login window's lock screen, bit 4 at the login window. High Performance sends `0x5`, and `0x15` at the login window; Standard sends `0x4`, and `0x14` at the login window (virtual Mac, macOS 26.7.1, 2026-12-28). |
 | `+0x12` | `u16`: display count, 1–25 |
 
 ### A display record, as sent
@@ -420,9 +446,9 @@ Each record is `0x38` bytes:
 | `+0x00` | `f64` BE: this screen's native density, 1.0 or 2.0; 0.0 if the Mac could not look its mode up |
 | `+0x08` | `f64` BE: the server-side scale applied to it, 1.0 unless the client asked for scaling |
 | `+0x10` | `u32`: the display id |
-| `+0x14` | logical bounds in points, as `(top, left, bottom, right)` `u16`s |
-| `+0x1c` | backing bounds in framebuffer pixels, the same way |
-| `+0x24` | `u32` flags: bit 0 main, bit 1 in a mirror set, bit 2 dynamic virtual display |
+| `+0x14` | logical bounds in points, as `(top, left, bottom, right)` `i16`s: a screen left of or above the main one has negative points |
+| `+0x1c` | backing bounds in framebuffer pixels, the same way, never negative |
+| `+0x24` | `u32` flags: bit 0 main, bit 1 in a mirror set, bit 2 dynamic virtual display, which clears when the Mac's Dynamic resolution setting is turned off |
 | `+0x28` | 16-byte pixel format |
 
 Bounds are edges, not an origin and size: a size is a difference of edges.
@@ -435,13 +461,17 @@ the session.
 
 `SetDisplay` (`0x0d`) selects one physical screen, or all of them combined. The
 next layout names the screen being sent, and the framebuffer becomes that
-screen's own pixels or the union of all of them. On the measured Mac these were:
+screen's own pixels or the union of all of them. On the virtual Mac, its 1280×800
+1x screen with a 1600×900-point 2x one to its right, these were (macOS 26.7.1,
+2026-12-28):
 
 | Sent | The layout's current screen | The framebuffer |
 |---|---|---|
 | all displays | `0xffffffff` | 4480×1800, the union |
-| display 4 (a 2x screen) | `4` | 3200×1800 |
-| display 1 (a 1x screen) | `1` | 1280×800 |
+| the 2x screen | its id | 3200×1800 |
+| display 1 (the 1x screen) | `1` | 1280×800 |
+
+A screen's id is not fixed: the 2x one's changed each time it was recreated.
 
 ### Server-side scaling in Standard mode
 
@@ -457,8 +487,10 @@ second `f64`.
 screen's and the shown screen's, times its window's own scale, which is 1 at 100%
 and less when the window is shrunk with scaling to fit on. At 100% that is
 `min(1, its density / the screen's)`: 0.5 for a 2x screen on a 1x display, 1.0
-otherwise. A window shrunk to fit asks the Mac for that much less again, so the
-Mac renders at the window's size. The quality, Adaptive or Full, plays no part.
+otherwise (Apple's viewer on the Mac mini, macOS 27.3.1, viewing the virtual
+Mac, 2026-12-28). A window shrunk to fit asks the Mac for that much less again,
+so the Mac renders at the window's size. The quality, Adaptive or Full, plays no
+part.
 
 **What zDesk asks for.** `min(1, browser density / screen density)`, as Apple's
 viewer does at 100%, at which zDesk always presents. A 1440×900 Retina screen
@@ -469,19 +501,25 @@ reaches a 2x browser at 1x.
 **Pointer positions.** The Mac still reads pointer events in the *unscaled*
 framebuffer's pixels. So zDesk divides each browser position by the factor in
 force; without that, the pointer lands at a fraction of its distance from the
-origin.
+origin: at factor 0.5 on a 1600×900-point 2x screen starting at x 1280, a move to
+(800, 450) in the scaled framebuffer landed at (1680, 225), half its offset into
+the screen (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 **When zDesk asks.** A browser density change or a new selection can send a new
 factor. Only an answering layout confirms it, and a request left unanswered for
-ten seconds is given up. The Mac handles the request at once, but its answer can
-take seconds to arrive behind a display switch.
+ten seconds is given up. The Mac handles the request at once, and its answer
+came within milliseconds to a fraction of a second, a display switch sent just
+before it included (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 ### Combined Display over mixed densities
 
 No single factor renders a 1x screen beside a 2x one. Apple's viewer does not try.
 In Combined Display over mixed densities it asks for its window's own scale alone,
 whatever its own density, so at 100% it keeps factor 1.0 and sends no
-`SetServerScaling`. It takes the native combined framebuffer and draws each
+`SetServerScaling` (2026-12-15). A window fitted to a screen narrower than the
+combined view sends that fit alone: on a 1920-point screen, 1920 / 2720 (Apple's
+viewer on the Mac mini, macOS 27.3.1, 2026-12-28). It takes the native combined
+framebuffer and draws each
 screen's region at that screen's size in points:
 - at medium interpolation;
 - over a dark grey background where the screens leave gaps;
@@ -494,7 +532,8 @@ combined framebuffer as Full's zlib is.
 
 Its menu names the view by the points the screens span ("Both Displays:
 2720 × 900"). Its Separate Windows option is the same single connection, with
-each window drawing one screen out of the same framebuffer, in either quality.
+each window drawing one screen out of the same framebuffer, in either quality
+(Apple's viewer on the Mac mini, macOS 27.3.1, 2026-12-28).
 
 "Mixed" is what Apple's viewer treats as mixed: at least one screen at 1x and at
 least one that is not. Screens that are all HiDPI, whatever their densities, are not
@@ -503,7 +542,9 @@ mixed.
 zDesk matches it, in the Combined Display session it is chosen for at the
 picker; a session of one screen at a time asks for the main screen over the
 combined view the Mac opens on, and never shows it. For a mixed combined layout
-the gateway asks for factor 1.0, in either picture. In the Full quality, which it
+the gateway asks for factor 1.0, in either picture, and the Mac sends the
+combined framebuffer unscaled to a 1x and a 2x browser alike (virtual Mac, macOS
+26.7.1, 2026-12-28). In the Full quality, which it
 decodes, and for a browser no denser than any screen, a 1x one, it composes the
 regions itself at that density, each composed pixel the mean of the Mac's pixels
 it covers, over the same grey, maps pointer positions back through them as below,
@@ -523,8 +564,10 @@ passed, which the page decodes into that framebuffer. The browser then:
 These are the only places remote pixels are rescaled, the gateway's downward
 alone (see [Input and display](architecture.md#input-and-display)).
 
-At factor 1.0 the combined framebuffer is the screens' native pixels side by side:
-a 2x screen beside a 1x one measured 5376×2287. Standard never resizes, so the
+At factor 1.0 the combined framebuffer is the screens' native pixels laid out by
+the screens' arrangement: beside each other their widths add in pixels while a
+vertical offset between them stays in points, and stacked their heights add
+(virtual Mac, macOS 26.7.1, 2026-12-28). Standard never resizes, so the
 gateway cannot ask for less, and need not: the Mac's rectangles are no video
 stream, so Combined Display has no picture ceiling and is shown whole at
 whatever its screens come to.
@@ -542,19 +585,21 @@ its window (a tablet's screen in landscape), at the client's screen's density
 either way. This stable creation phase lets macOS restore the displays'
 saved arrangement and window placement before their live sizes are applied: on
 the virtual Mac, a window left on the second display under Apple's viewer came
-back there under zDesk. In a session started with resize, each later viewport report asks for a new size,
+back there under zDesk (macOS 26.7.1, Apple's viewer on the Mac mini,
+2026-12-28). In a session started with resize, each later viewport report asks for a new size,
 and the next layout confirms it. Everything in this section and the next holds as well
 for the unofficial `virtual_display = true` under `ard`, which sends the same
 messages, its second configuration following the first layout since no media
-stream is offered there; on macOS 26 the Mac answered them the same way, and
-that is the only macOS it was tried on.
+stream is offered there; the virtual Mac answered them the same way (macOS
+26.7.1, 2026-12-28), and the Mac mini answered such a session's sizes (macOS
+27.3.1, 2026-12-28).
 
 `SetDisplayConfiguration` (`0x1d`) carries a display count and, for each display,
 one descriptor with five modes:
 
 | Descriptor field | Value zDesk sends |
 |---|---|
-| name | 120 bytes, UTF-8 and zero-filled: `Screen Sharing Virtual Display`, and `Screen Sharing Virtual Display #2` for the second, which are the names Apple's viewer's displays have. It is what the Mac calls the display, in its Displays settings and to its applications; left empty, the displays have no name and the Mac lists them as ` (1)` and ` (2)`. |
+| name | 120 bytes, UTF-8 and zero-filled: `Screen Sharing Virtual Display`, and `Screen Sharing Virtual Display #2` for the second, which are the names Apple's viewer's displays have. It is what the Mac calls the display, in its Displays settings and to its applications; left empty, the displays have no name: two are listed as ` (2)` for the first and ` (1)` for the second, and one alone by an empty name (virtual Mac, macOS 26.7.1, 2026-12-28). |
 | display flags | 0 in the opening configuration, then 1: dynamic resolution. Bit 1, never sent, tells the Mac to leave the refresh rate alone and ignore the mode's. |
 | display type | 0, as Apple's viewer sends |
 | physical size | millimetres, as big-endian `f32`: the maximum backing size at 264 dpi, 369.45×207.82 |
@@ -584,16 +629,20 @@ request differs from Apple's viewer's in three ways:
   displays](#two-virtual-displays)).
 
 **Rules that follow from the measurements:**
-- **The maximum is a ceiling.** Putting the current mode there made the Mac refuse
-  anything larger. With 3840×2160 it accepted every size asked for, including
-  bursts of them and sizes below the 800×600 Apple's own UI allows.
+- **The maximum is a ceiling.** A display refuses any size larger than the
+  maximum it was created with, even when a later descriptor names a larger
+  maximum, and the Mac restarts the media stream for the refused request all the
+  same. With 3840×2160 it accepted every size asked for, a burst of four sent back
+  to back included, carried out in turn (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **The physical and maximum sizes are required.** With either left at zero the
   Mac creates no display: macOS refuses the configuration as an invalid size, and
-  the session stays on the Mac's own display, answering no resize. Apple's viewer
-  fills both from its largest mode.
+  the session stays on the Mac's own display, answering no resize, though the
+  media stream is still offered and answered for that display (virtual Mac, macOS
+  26.7.1, 2026-12-28). Apple's viewer fills both from its largest mode.
 - **The window's size waits for the media stream.** Apple's viewer opens at the
   canonical displays with dynamic resolution off unless the session was started
-  with it, and then sends no window size until the user turns it on; zDesk
+  with it, and then sends no window size until the user turns it on (Apple's
+  viewer on the Mac mini, macOS 27.3.1, viewing the virtual Mac, 2026-12-28); zDesk
   always follows the window. A viewer started with it switches to
   dynamic resolution only once its media stream is set up, so the stream is
   offered first for the canonical displays, and the size goes out when the Mac
@@ -607,33 +656,38 @@ request differs from Apple's viewer's in three ways:
   is what turns dynamic resolution on. A configuration asking for the mode
   showing changes no display, so no changed layout answers it. The Mac
   restarts the media stream for it all the same, as for any configuration in
-  High Performance: it stops the stream, sends the unchanged layout again, and
-  about 1.5 s later announces its ports again with message 1. The next size
+  High Performance: it stops the stream at once and, about 1.5 s later, sends the
+  unchanged layout again together with message 1 announcing its ports (virtual
+  Mac, macOS 26.7.1, 2026-12-28). The next size
   waits for the restarted stream, as Apple's viewer's does: the announcement's
   one offer is for the display showing, and the size goes at its answer.
-- **800×600 points is the least Apple's viewer asks for,** at 1x and at 2x
-  alike: its window goes no smaller. Below it the virtual Mac sent no picture
-  of some displays. At 1x it made whatever it was asked, and its encoder
-  refused the heights too low for four strips ([In strips](#in-strips)). At 2x
-  it answered with a display of its own choosing, 800×600 points for 320×30
-  and 960×600 for 640×400, and after the first of those its screen capture
-  lost the display and no picture came at all, with no encoder error. zDesk's
-  gateway asks a Mac for no display under 800×600 points, so neither is asked
-  for: a window under it is raised to it side by side,
+- **800×600 points is the least Apple's viewer asks for,** at 1x (Apple's viewer
+  on the Mac mini, macOS 27.3.1, 2026-12-28) and at 2x (2026-10-13) alike: its
+  window goes no smaller. zDesk's gateway asks a Mac for no display under
+  800×600 points either: a window under it is raised to it side by side,
   and a smaller window scrolls the display. A configured `size` under it fails
   `check-config`. What the Mac says
   of a display it sends no picture of is still read
   ([In strips](#in-strips)).
-- **Ask for 1x or 2x only.** The Mac does not round a fractional ratio. 1.5x and
-  1.25x modes produced 2x displays of fewer points, with zoomed text and a Dock
-  shrunk to fit.
+- **Ask for 1x or 2x only.** A fractional ratio is rounded up: 1.5x and 1.25x
+  modes made 2x displays of the points asked for, so the Mac sent more pixels
+  than the mode named (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **Every descriptor after the opening one is dynamic,** even in a session
   started without resize, so a reconnect re-enables the Mac's Dynamic resolution
   setting, as Apple's viewer's does. Resize controls only whether zDesk acts on
-  later viewport reports.
-- **The display outlives its session briefly.** A reconnect within a few seconds
-  finds it still there with the same id; after about 45 seconds the Mac is back on
-  its physical display. The new session's own layout arrives either way.
+  later viewport reports. Turning Dynamic resolution off on the Mac clears bit 2
+  of the display's record flags, and the next dynamic configuration turns it on
+  again (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **A virtual display asked for without the stream outlives its session
+  briefly.** The Mac keeps such a display 15 s after its last viewer leaves. A
+  reconnect within that finds it still there with the same id; after it the Mac
+  is back on its physical display, and a reconnect makes a new display. A
+  Standard session that asks for no display, started inside those 15 s, is shown
+  the lingering display and keeps it for as long as it stays. The new session's
+  own layout arrives either way (virtual Mac, macOS 26.7.1, 2026-12-28). A High
+  Performance session's display goes within milliseconds of the session closing,
+  so a reconnect always gets a fresh display, its Dynamic resolution off (virtual
+  Mac, macOS 26.7.1, 2026-12-28).
 - **Another viewer's stream holds the display.** While one viewer's media
   stream runs, the Mac ignores the display configurations of every other viewer,
   the opening one included, and lays out the first viewer's display for them
@@ -641,34 +695,36 @@ request differs from Apple's viewer's in three ways:
   there and ends. An `ard` session with `virtual_display = true` has no stream
   to be refused, so its first layout is what tells it. When that layout is not
   the canonical display it asked for, the session shows the other viewer's
-  display at that viewer's size and follows its changes. So does a change of
+  display at that viewer's size and follows its changes (virtual Mac, macOS
+  26.7.1, 2026-12-28). So does a change of
   the display the session did not ask for, past its opening: another viewer's,
   such as a High Performance viewer connecting after the session took the
   display back from the last, which gets its displays from the Mac as no stream
   runs then. Nothing is asked for at that change. After a login at a headless
-  Mac that sends its frame buffer's layout twice, the session's own display
-  arriving behind the second is taken for such a change. The session's next
-  window resize then goes out uncovered, answered within about 2 s, and that
-  ends the ride. A request left unanswered
-  for 30 s also starts the ride. While riding, the session still asks for its window's size at each
-  window report and each change of the display, uncovered, waiting 5 s for the
-  answer with the picture held to one pixel, as for any change it sends. The
-  Mac answered in about 2 s whenever it answered at all. While the other
-  viewer's stream runs, nothing answers, and the picture is held for those 5 s.
-  A layout at the size asked for ends the ride.
+  Mac that sends its frame buffer's layout twice (the Mac mini, 2026-12-20),
+  the session's own display arriving behind the second is taken for such a
+  change. The session's next window resize then goes out uncovered, answered in
+  about 1.5 s with no stream running (virtual Mac, macOS 26.7.1, and the Mac
+  mini, macOS 27.3.1, 2026-12-28), and that ends the ride. A request left
+  unanswered for 30 s also starts the ride. While riding, the session still asks
+  for its window's size at each window report and each change of the display,
+  uncovered, waiting 5 s for the answer with the picture held to one pixel, as
+  for any change it sends. The Mac answered in about 1.5 s whenever it answered
+  at all. While the other viewer's stream runs, nothing answers, and the picture
+  is held for those 5 s. A layout at the size asked for ends the ride.
 
   The owner leaving is not always announced. On a Mac with a physical display,
-  the Mac moves the session to that display within a second, and the session
-  asks for a display of its own at its window's size, as it does after a login
+  the Mac moves the session to that display within about a second (virtual Mac,
+  macOS 26.7.1, 2026-12-28), and the session asks for a display of its own at
+  its window's size, as it does after a login
   ([A login or logout at the Mac](#a-login-or-logout-at-the-mac)). On a headless
-  Mac mini, no `MiscStatus` 17 came and the virtual-display bit stayed set.
-  Once, 2 s after the owner left, the Mac sent a layout of the same display,
-  same id, reset to 1920×1080 at 1x. The four other times it sent `MiscStatus`
-  5 (the displays sleeping) and nothing more. In the one of those that moved
-  the pointer, the displays woke (`MiscStatus` 6) and that reset layout followed.
-  The session asks for its window's size at that change, and the Mac answers
-  it. A window report while the displays sleep waits for an update to go out
-  after, which does not come, and is given up on after the 5 s.
+  Mac mini no `MiscStatus` 17 comes, and no `MiscStatus` 5 or 6: within two
+  seconds of the owner leaving the Mac sends a layout of a fresh display, a new
+  id at 1920×1080 at 1x with the virtual-display bit still set, whether or not
+  its screen was moving (macOS 27.3.1, 2026-12-28). The session asks for its
+  window's size at that change, and the Mac answers it. A window report while
+  the displays sleep (`MiscStatus` 5) waits for an update to go out after, which
+  does not come, and is given up on after the 5 s.
 
   With no stream running, the Mac takes every viewer's configurations, and the
   last one sizes the display they all show.
@@ -694,19 +750,25 @@ changes, as read from Apple's viewer and daemon and as macOS 26 answered:
   Nothing known in the descriptor says where; the arrangement is changed on the
   Mac, in System Settings → Displays → Arrange, or by any program in its desktop
   session through `CGConfigureDisplayOrigin`. A later configuration keeps an
-  arrangement made that way, and a new session sometimes opened with it and
-  sometimes with the second display on the right again.
+  arrangement made that way. A new session opens with the second display on the
+  right again, unless it configures sizes whose arrangement macOS saved from an
+  earlier session, which restores that arrangement (virtual Mac, macOS 26.7.1,
+  2026-12-28).
 - **The layout lists both under the combined sentinel,** the first display
   first, and its framebuffer is the span of the two: 2880×900 over two 1440×900
   displays. The records stay in that order however the displays are arranged,
-  and their corners are the framebuffer's, never negative: with the second
-  display dragged above a 1440×900 first, the first's record was at 0,900 and
-  the second's at 0,0. Each record's backing rectangle is where that display sits in the
+  and their backing corners are the framebuffer's, never negative: with the
+  second display dragged above a 1440×900 first, the first's backing rectangle
+  was at 0,900 and the second's at 0,0, while the second's logical bounds were
+  at 0,−900. Each record's backing rectangle is where that display sits in the
   span, and pointer positions are addressed in the span too. A position of
   100,200 on the second of those displays, sent as 1540,200, put the Mac's
   pointer at 1540,200; over two 1280×800 displays at 2x, 2660,200 put it at
-  1330,100 in points. A position sent in the first second after the layout
-  moved nothing, on one display as on two.
+  1330,100 in points. A position sent less than a second after the layout moved
+  nothing, on one display as on two: moves 0.0 and 0.3 s after it were dropped
+  and those from 0.7 s on taken (virtual Mac, macOS 26.7.1, 2026-12-28). The Mac
+  ignores pointer input for 2 s after its agent reports where the cursor is,
+  which it does when it starts watching the screen.
 - **The media stream has a video leg per display.** Message 1 enables video 2,
   on the port after video 1's; the offer carries the second display's keys and
   offer behind the first's; the answer has a blob for each
@@ -716,7 +778,8 @@ changes, as read from Apple's viewer and daemon and as macOS 26 answered:
   right, that is the first: asked for 1366×768 beside 1024×700, each leg's
   pictures were its own display's size. With the second dragged to the left of
   the first or above it, in the Mac's Displays settings, video 1 carried the
-  second display's pictures, and zDesk reads each leg as the display the
+  second display's pictures, whichever order the offer listed them in (virtual
+  Mac, macOS 26.7.1, 2026-12-28), and zDesk reads each leg as the display the
   layout places there (`MediaStream::arrange`). A diagonal arrangement has not
   been tried. Each leg has its own keys, SSRC, reports, rate feedback and
   keyframe requests, and the offers carry the session's one call id, as Apple's
@@ -729,7 +792,8 @@ changes, as read from Apple's viewer and daemon and as macOS 26 answered:
   window for each. The choice is answered in the gateway: the Mac sends both legs
   whatever is chosen, and the leg of a display nobody is shown is authenticated,
   counted for liveness and dropped. A display coming into view starts at a
-  keyframe the Mac is asked for with a PLI on its leg. In a session started with
+  keyframe the Mac is asked for with a PLI on its leg, which brings one on that
+  leg only (virtual Mac, macOS 26.7.1, 2026-12-28). In a session started with
   resize the tab's window sizes the second display, and otherwise both are the
   size the session keeps. See
   [Display geometry](architecture.md#display-geometry).
@@ -739,8 +803,9 @@ changes, as read from Apple's viewer and daemon and as macOS 26 answered:
   picture of a display nobody is shown, since none of its pictures is put
   together.
 
-Checked on macvm only, decoded and passed, at 1x and 2x. HDR on either display,
-a physical Mac, and what Apple's viewer does beside it have not been.
+Checked on the virtual Mac only, passed, at 1x and 2x (macOS 26.7.1,
+2026-12-28). HDR on either display, a physical Mac, and what Apple's viewer does
+beside it have not been.
 
 ### Resizing a High Performance display, as measured
 
@@ -750,9 +815,10 @@ before negotiating the new stream. It still has one change out at a time: a
 resize that ends while a change is outstanding is dropped, not queued. The next
 can go once the answering layout changes the window's size or the new stream
 is ready, and the window is then refitted to the Mac's size. Nothing in that
-waits on a timer.
-On macvm, a second resize ended 1.3 s after the first sent nothing, and the
-window snapped back to the first one's size when it settled.
+waits on a timer. Each drag sent one request, at its release; a second drag
+released soon after the first sent nothing, and the window snapped back to the
+first one's size when it settled (Apple's viewer on the Mac mini, macOS 27.3.1,
+viewing the virtual Mac, 2026-12-28).
 
 A browser has no equivalent resize-end event, so zDesk's page debounces window
 reports for 250 ms. The gateway keeps the latest report rather than dropping
@@ -773,8 +839,12 @@ Three behaviours of the Mac shape how zDesk resizes:
   not available — see [Display changes](#display-changes).
 - **A read racing a shrink crashes the Mac's capture agent.** Serving a pixel read
   sized for the old display after the display shrank crashes `ScreensharingAgent`.
-  The session then loses its virtual display, and often its connection. The update
-  arming counts as such a read. So zDesk:
+  The session then loses its virtual display: the Mac lays out its physical one
+  and never answers the shrink. The update arming counts as such a read. On the
+  virtual Mac every shrink with the screen moving crashed the agent, arming alone
+  enough, and a still screen, with no read in progress, crashed nothing (macOS
+  26.7.1, 2026-12-28). Whether the crash can also cost the connection is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). So zDesk:
   - sends a change only with no full-size request outstanding: at the end of
     an update, or at once while the media stream holds polling to one pixel,
     unless an update is being read;
@@ -782,13 +852,16 @@ Three behaviours of the Mac shape how zDesk resizes:
     has;
   - polls that pixel incrementally until the answering layout;
   - never has two changes outstanding.
-- **The Mac reads nothing while it writes an update.** It holds the connection's
-  lock while it compresses and sends a rectangle. A client that drains a
-  multi-megabyte repaint slowly therefore leaves its own messages unread until the
-  repaint is through. zDesk lists the media stream first from its opening
-  `SetEncodings`, as Apple's viewer does, so the Mac suppresses image repaints
-  before media negotiation starts. Updates the Mac pushes unasked hold the
-  same lock (see [Other messages](#other-messages)).
+
+  With the one-pixel arming first, every change was answered and nothing
+  crashed (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **zDesk lists the media stream first from its opening `SetEncodings`,** as
+  Apple's viewer does, so the Mac sends no image repaints before media
+  negotiation starts. Whether a large update the Mac is writing leaves a
+  client's own messages unread is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced): on the virtual
+  Mac its input was read as it came while a large update was blocked (macOS
+  26.7.1, 2026-12-28).
 
 ## Input
 
@@ -798,14 +871,16 @@ RFB's mask is bit 1 left, bit 2 middle, bit 3 right. The Mac swaps bits 2 and 3
 for every protocol version except 3.888 and 3.889, and its agent reads the mask as
 macOS button numbers (left, right, center). So on 003.889 a by-the-book
 right-click arrives as a middle-click, which macOS does nothing visible with, in
-either mode. `Buttons` in `src/vnc.rs` swaps the two bits for both Apple subtypes.
+either mode (virtual Mac, macOS 26.7.1, 2026-12-28). `Buttons` in `src/vnc.rs`
+swaps the two bits for both Apple subtypes.
 
 ### A Mac scrolls by a distance
 
 The wheel bits of the pointer mask are a poor scroll on a Mac. It scrolls only for
-a mask of exactly `0x08` (up) or `0x10` (down), about two pixels a pulse. Any other
+a mask of exactly `0x08` (up) or `0x10` (down), one point a pulse. Any other
 combination is posted as buttons: a wheel bit with a button held becomes Back or
-Forward, and the horizontal bits `0x20`/`0x40` become clicks on buttons 5 and 6.
+Forward, and the horizontal bits `0x20`/`0x40` become clicks on buttons 5 and 6
+(virtual Mac, macOS 26.7.1, 2026-12-28, in both modes).
 
 Apple's viewer sends a scroll in a message of its own instead, the scroll-wheel
 event of the second event message (`0x17`), and so does zDesk, in both modes
@@ -831,9 +906,9 @@ Each group of three is horizontal, vertical, then a third axis, and a scroll up 
 to the left is positive, the opposite of the DOM's. The agent copies every field
 into the `CGEvent` it posts, so an application receives what was sent: zDesk
 sends the distance as the point delta, a tenth of it as the line delta, and the
-continuous flag, which an application reads as a precise scroll. Checked on macOS
-26.6 in both modes with a window that logs its scroll events: 40 points right and
-25 up arrive as exactly that, at the pointer.
+continuous flag, which an application reads as a precise scroll. Checked in both
+modes with a window that logs its scroll events: 40 points right and 25 up arrive
+as exactly that, at the pointer (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 The scroll phase is macOS's own: 1 for a gesture's first scroll, 2 for each one
 after it, 4 for its end, which carries no distance, and 0 for a scroll in no
@@ -856,13 +931,13 @@ the predominant axis, as AppKit's do by default, keeps to it event by event: eac
 scroll moves only on the axis it moves more on, inside a gesture or not. A
 touchpad's swipe as a browser reports it is rarely straight. On a Windows
 precision touchpad most of a swipe's events move on both axes, the smaller one
-now and then outweighing the larger, so a sideways swipe stalls sideways and steps
-up and down. zDesk therefore holds each gesture to one axis and sends nothing on
+now and then outweighing the larger (2026-12-06), so a sideways swipe stalls
+sideways and steps up and down. zDesk therefore holds each gesture to one axis and sends nothing on
 the other until the gesture ends. Until a gesture opens, each scroll is spent on
 the axis it moves more on (the vertical one on a tie), and the gesture opens on the
 axis of the first scroll that makes a whole point. This also takes a diagonal scroll away from the views that allow
-one. Checked on macOS 26.7.1 (25G241) in a Standard session, against a window
-logging its scroll events and its scroll view's position. The phases arrived as
+one. Checked on the virtual Mac, macOS 26.7.1, in a Standard session, against a
+window logging its scroll events and its scroll view's position (2026-12-28). The phases arrived as
 sent, as AppKit's own phase values, in both directions. A sideways swipe whose
 every third event moved more vertically than sideways scrolled the view vertically
 on those events, with phases or without. Held to its axis, the same swipe moved
@@ -905,7 +980,7 @@ subtype (on `remoteOs` because a display's own tab hears it and not `connected`)
   events whose distance is −100 ln(scale). Its own end, one more of no distance
   marked ended, Blink drops before the page, so a Ctrl-wheel of no distance is
   always a smart zoom and the page ends a pinch after 300 ms without another.
-  It gives a rotation no angle: at most a sliver of pinch.
+  It gives the page nothing for a rotation.
 - Safari sends a pinch and a rotation as WebKit's `gesture…` events, whose scale
   and rotation (clockwise) count from the gesture's start, and no wheel beside
   them. It sends a page nothing for the double-tap.
@@ -913,17 +988,27 @@ subtype (on `remoteOs` because a display's own tab hears it and not `connected`)
   300 ms without another. Its deltaY is linear, -100 times the magnification,
   which the page reads with Chromium's inverse, so a Firefox pinch zooms the Mac
   a little further than the fingers did (a deltaY of -30 is sent as 0.35, not
-  0.30).
+  0.30). It sends nothing for a smart zoom or a rotation.
 
 So a smart zoom passes from Chromium, a rotation from Safari, and a pinch from
-either.
+any of them. Read in Chrome 159, Safari 27.0 and Firefox 162 on the virtual Mac
+(macOS 26.7.1, 2026-12-28).
 
-Checked on macOS 26.7.1 (25G241) in a Standard session, against a window holding
-a scroll view that allows magnification and logging the events it receives. Each
-smart zoom arrived as a smart magnify at the point it was sent. A pinch arrived in
-AppKit's began, changed and ended phases and zoomed the view; a rotation arrived
-in the same phases. Sent while a glide was open, a gesture arrived after that
-glide's end.
+Checked on the virtual Mac, macOS 26.7.1, in a Standard session, against a
+window holding a scroll view that allows magnification and logging the events it
+receives (2026-12-28). Each smart zoom arrived as a smart magnify at the point it
+was sent. A pinch arrived in AppKit's began, changed and ended phases and zoomed
+the view; a rotation arrived in the same phases. Sent while a glide was open, a
+gesture arrived after that glide's end. A pinch that came within about a second
+of a scroll gesture's end arrived in full but did not zoom the scroll view, which
+AppKit's scroll view does on its own after a scroll.
+
+In a High Performance session the Mac merges a pinch's and a rotation's steps,
+two of them arriving as one of their sum, and often posts no end for a pinch,
+though a rotation's always came. The zoom's total still came out right, but an
+application that waits for a pinch's end gets none. The same messages in a
+Standard session arrived step by step, each with its end (virtual Mac, macOS
+26.7.1, 2026-12-28).
 
 "Swipe between pages" is no message of its own: an application builds it from a
 sideways scroll's gesture through AppKit's swipe tracking, which follows the
@@ -945,14 +1030,17 @@ phase, and the series' end after the last. A wheel's scroll, which has no
 gesture, goes alone. Offered to the swipe tracking, a sideways glide with only its
 scrolls was cancelled at its first one; inside the series the tracking followed
 it, and a swipe of 800 points went back a page, or forward, in either direction.
-A vertical glide arrived as the same scrolls as without the series.
+A vertical glide arrived as the same scrolls as without the series (virtual
+Mac, macOS 26.7.1, 2026-12-28).
 
 A trackpad's gesture ends when the fingers lift, and the coasting after it is
 the Mac's momentum: scrolls in no gesture, with momentum phases (1 began, 2
 changed, 3 ended) in the message's momentum field. Ended any later, a swipe's
 gesture keeps Chrome's back and forward arrow on the Mac up through the
-coasting, which runs a second or more after a flick. Chrome 151 and later mark
-the coasting's wheel events `momentum`, and the page sends those as `coast`.
+coasting, which runs a second or more after a flick (2026-12-07). Chrome 151 and
+later mark the coasting's wheel events `momentum`, as Chrome 159 did on the
+virtual Mac, where Safari 27.0 and Firefox 162 had no such property (macOS
+26.7.1, 2026-12-28), and the page sends those as `coast`.
 The gateway then ends the glide's gesture series, keeps its axis, and sends the
 rest as momentum until the coasting stops for 150 ms or the fingers are back.
 Safari and Firefox say nothing of where the fingers lifted and send the
@@ -966,15 +1054,19 @@ wheel events stop as they do at a lift, and Chromium's own event at the lift,
 marked ended, Blink drops before the page. So fingers held still mid-swipe end
 the gesture 150 ms after they stop. Under Apple's viewer, or locally, Chrome's
 back arrow stays put while they rest; through zDesk it slides back slowly, the
-swipe cancelling, with the fingers still down. A longer idle would keep it up
+swipe cancelling, with the fingers still down (2026-12-07). A longer idle would keep it up
 longer, and keep it up that much longer after every slow swipe that lifts as
 well, which is the common case.
 
-Checked on the same Mac: a sideways flick's swipe ended at the lift and still
-went back a page, and a vertical flick's coasting arrived as momentum, began,
-changed and ended, after its gesture's end.
+Checked on the same Mac, in both modes: a sideways flick's swipe ended at the
+lift and still went back a page, and a vertical flick's coasting arrived as
+momentum, began, changed and ended, after its gesture's end (virtual Mac, macOS
+26.7.1, 2026-12-28).
 
 ### Keys
+
+Each of these was read in both modes on the virtual Mac (macOS 26.7.1,
+2026-12-28).
 
 - **Modifiers follow the keysym.** An uppercase letter brings Shift with it, and a
   held Shift is stripped from a lowercase one. A shortcut under Caps Lock must
@@ -993,17 +1085,20 @@ changed and ended, after its gesture's end.
 
 The plain pointer event carries no click count. Given none, the Mac chains
 clicks itself: presses on the same spot within its double-click interval become
-a double-click. That interval is the one the Mac's agent read when the user
-logged in, and changing the preference does not reach a live session until
-logout or reboot. So through the plain pointer event, a Mac with a stale or very
-short threshold does not double-click.
+a double-click. That interval is the one the Mac's agent read when it started.
+An agent lives only as long as its session's daemon, which ends some seconds
+after its last viewer leaves, so a session that starts after a pause gets a new
+agent and a fresh reading, and a running session keeps the one it started with
+(virtual Mac, macOS 26.7.1, 2026-12-28). So through the plain pointer event, a
+Mac with a stale or very short threshold does not double-click.
 
 Apple's viewer sends its clicks in `EncryptedInputEvent` (`0x10`) instead, with
 the click count AppKit gave the press. Given a count, the Mac posts the event
 with it and chains nothing. zDesk does the same in both modes: a press or a
 release goes as `0x10` with the browser's click count, and a move stays a plain
-pointer event. A session is refused on a Mac whose ServerInit does not list
-`0x10`.
+pointer event. The Mac posted exactly the counts given, a double-click 0.76 s
+apart and a triple included (virtual Mac, macOS 26.7.1, 2026-12-28). A session
+is refused on a Mac whose ServerInit does not list `0x10`.
 
 A release repeats its press's count, as AppKit's mouse-up does, so the release
 of a button the page or the session lost track of still matches its press.
@@ -1023,8 +1118,8 @@ can therefore arrive as the second click of a double-click.
 The Mac keys that decryptor twice: at authentication with `MD5(shared secret)`,
 and again when it sends the rekey, with the key the rekey carries. So once the
 record layer is up, the block goes under the record key. Under `MD5(shared
-secret)` every one fails the Mac's marker check and is logged as a decryption
-error.
+secret)` every one fails the Mac's marker check, is logged as a decryption
+error and posts nothing (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 Two markers in the block say what it carries, and a marker other than 0 or
 `0xff` is a decryption error:
@@ -1047,40 +1142,44 @@ the block. zDesk does not send that form.
 Its body is a `u16` version (1), a `u32` interval in microseconds and the armed
 rectangle.
 - **A still screen gets nothing unrequested,** armed or not. Armed, the next
-  change is pushed however long the screen was still: a virtual Mac armed at 0
-  and never asked again pushed a change after four seconds of a still screen.
-- **A changing screen is pushed as fast as the Mac captures it** when the interval
-  is 0. A YouTube video playing on a 1920×1080 virtual display drew 60–90 updates
-  a second, 15–33 MB/s of zlib, for two requests. Unarmed, the same screen drew
-  nothing after the update asked for.
-- **The interval paces the pushes.** At 1,000,000 the Mac pushed about one update
-  a second. The daemon pushes once the interval has passed since its last update
-  finished, so any interval above 0 leaves its sender idle that long after each
-  one.
+  change is pushed at once however long the screen was still: the virtual Mac
+  armed at 0 and never asked again pushed a change after 59.5 s of a still
+  screen (macOS 26.7.1, 2026-12-28). The Mac keeps no schedule of its own for a
+  still screen.
+- **A changing screen is pushed as fast as the Mac captures and codes it** when
+  the interval is 0. Unarmed, the same screen, a video playing, drew nothing
+  after the update asked for (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **The interval paces the pushes.** At 1,000,000 the Mac pushed one update
+  about every second plus the time the update took to send (virtual Mac, macOS
+  26.7.1, 2026-12-28). The daemon pushes once the interval has passed since its
+  last update finished, so any interval above 0 leaves its sender idle that long
+  after each one.
 - **Apple's viewer arms a running session with 0,** in both of its modes. It
   sends the all-ones value below only while the session is paused, and no
-  interval in between.
+  interval in between (in Standard mode, Apple's viewer on the Mac mini, macOS
+  27.3.1, viewing the virtual Mac, 2026-12-28).
 - **The Mac throttles itself, by what the connection drains.** Each time it
   sends, the daemon estimates the link's bytes a second from how fast its socket
   empties, and holds the next update, pushed or asked for, while more than a
   tenth of that is still queued. The viewer does no pacing of its own.
-- **A physical display needs the pushes.** In Standard mode on a physical display
-  an incremental request alone is answered late: armed at 1,000,000, a scrolling
-  window drew 2–9 updates a second with the Mac silent for a second at a time,
-  where the same scroll on a virtual display drew 20–30. With the interval at 0
-  the physical display is smooth.
+- **A physical display needs the pushes.** In Standard mode on a physical Mac's
+  panel an incremental request alone is answered late: armed at 1,000,000, a
+  scrolling window drew 2–9 updates a second with the Mac silent for a second at
+  a time, where the same scroll on a virtual display drew 20–30. With the
+  interval at 0 the physical display is smooth (a physical Mac, macOS 26,
+  2026-10-02). The virtual Mac's own display keeps up with requests alone (macOS
+  26.7.1, 2026-12-28).
 - **Each update carries one rectangle, read off the screen as it is sent.** The
   daemon keeps the rectangles the screen changed in, merging one into another
   only where their union is hardly larger than the two, and sends the first of
   them in each update, read off the screen at that moment. A moving window
   changes in many strips at each capture, a minimising one in a staircase of
   them. Pushed at 0, the strips of one capture follow one another within a few
-  milliseconds and show one moment of the animation. Any wait between updates,
-  an interval above 0 or a request per update, has each strip read off a later
-  capture: at 33,333 with a request after each update, a virtual Mac sent one
-  band every 17 ms, and the minimising window was a stack of bands from
-  different moments of the genie. There is no frame boundary on the wire for a
-  client to put them back together.
+  milliseconds and show one moment of the animation (virtual Mac, macOS 26.7.1,
+  2026-12-28, every update one rectangle, in Full and Adaptive). Any wait
+  between updates, an interval above 0 or a request per update, has each strip
+  read off a later capture. There is no frame boundary on the wire for a client
+  to put them back together.
 - **A Standard session is armed as Apple's viewer arms one.** Adaptive and Full
   quality arm 0 and send no request after an update, so the page paints the
   strips as the Mac reads them. The Mac's own throttle paces them, held by the
@@ -1092,53 +1191,43 @@ rectangle.
   the all-ones value and pushes nothing while it is. Apple's viewer arms it when
   it pauses its session: its window minimised or fully covered, its view hidden,
   the viewing Mac's lid closed or its Space left. It arms 0 again when the
-  window shows, with no request. Armed again, the Mac pushes what changed while
-  the word was all-ones only some seconds later, with no request and no other
-  change of the screen: Apple's viewer on macvm, viewing a Mac mini whose four
-  small squares changed while it was hidden, showed the old squares for 2 to 7 s
-  after it showed again, and a zDesk page on macvm, in either Standard picture,
-  got them 0.6 to 7.9 s after it showed, most often at about 7.8 s. An
+  window shows, with no request (Apple's viewer on the Mac mini, macOS 27.3.1,
+  viewing the virtual Mac, 2026-12-28). Armed again, the Mac pushes what changed
+  while the word was all-ones only some time later, with no request and no other
+  change of the screen: arming queues no refresh, and the change goes out when
+  the Mac's sender next wakes, on no schedule. How long that takes is
+  [not established](apple-vnc-889-unconfirmed.md#seen-not-established). An
   incremental request does not hurry the Mac, and a non-incremental one is
-  answered at once. A Standard session in zDesk arms the word while its page is
+  answered at once (virtual Mac, 2026-12-18). A Standard session in zDesk arms the word while its page is
   hidden and arms 0 when the page shows, with no request, as Apple's viewer
   does. A published description reads the word as a screen id, with all-ones
   meaning all displays. It is not one: `SetDisplay` selects the screen.
 
-Unpaced pushes cost a client its input. The Mac
-[reads nothing while it writes an update](#resizing-a-high-performance-display-as-measured),
-and at interval 0 pushed updates follow one another for as long as the screen
-changes. A client that drains the connection more slowly than the Mac captures — a
-busy gateway, a slow link — has its clicks, keys and display changes left unread
-for the length of the animation. On a Mac playing a video, input went unread for
-35–104 s at a time and then arrived as hundreds of queued events in one second.
-Apple's viewer never meets this in High Performance mode: it takes the picture
-from the media stream (encoding `0x3f2`), and the daemon's framebuffer sender
-skips such a viewer. zDesk does too once the stream is up, and then arms and
-polls one pixel — see [RFB while the stream runs](#rfb-while-the-stream-runs).
-
-A client that decodes each update meets it at 0. A gateway decoding every
-update of Standard's ZRLE, held to 15% of a core, on a display of the Mac's own,
-with an animation and a scrolling window on the Mac and the pointer sweeping,
-sampled once a second:
-
-| Interval | Seconds with input unread, of about 53 | Most unread | Picture |
-|---|---|---|---|
-| 0 | 47 | 41,616 bytes | 4.8 Mpx/s |
-| 33,333 | 4 | 1,190 bytes | 4.7 Mpx/s |
-| 1,000,000 | 2 | 2,856 bytes | 1.4 Mpx/s |
-
-A Standard session passing the Mac's Adaptive picture decodes none of it, so the
-gateway only forwards, and the page's link is what holds the connection. At 0,
-behind a page held to 1 Mbit/s with Full quality, passed at the time, and to
-300 kbit/s with Adaptive, a full-window animation on the Mac and the pointer
-sweeping, no sample of 44 had input unread, while the Mac's send queue stayed
-full.
+At interval 0 pushed updates follow one another for as long as the screen
+changes, and a client that drains the connection more slowly than the Mac
+captures holds the Mac's send queue full. Whether that leaves the client's own
+clicks, keys and display changes unread is
+[not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). On the virtual Mac
+it did not: a gateway sending its tiles while held to 15% of a core, and a
+session passing the Adaptive picture to a page held to 300 kbit/s, had their
+input read as it came while a full-window animation played and the Mac's send
+queue backed up (macOS 26.7.1, 2026-12-28). A Standard session passing the
+Adaptive picture decodes none of it, so the gateway only forwards, and the
+page's link is what holds the connection. Apple's viewer in High Performance
+mode takes the picture from the media stream (encoding `0x3f2`), and the
+daemon's framebuffer sender skips such a viewer. zDesk does too once the stream
+is up — see [RFB while the stream runs](#rfb-while-the-stream-runs).
 
 Arming the full framebuffer at setup and after every layout is still required,
-because it keeps cursor updates alive across logins and locks. Its rectangle is
-not a flow-control knob: changing it mid-session corrupts later updates, except
-for the one-pixel arming around a High Performance resize and while the media
-stream carries the picture.
+because it keeps pixel and cursor updates alive across logins and locks. Its
+rectangle is not a flow-control knob. Changing it mid-session corrupts nothing,
+but from then on the Mac clips each change to it, grown 2 pixels a side within
+the display and, for `0x3f3`, rounded out to an 8-pixel grid with 8 more: armed
+over 640×400, Full came as 642×402 and Adaptive as 656×416. A change outside it
+is lost, and not sent when the whole framebuffer is armed again, until the screen
+changes there again or a non-incremental request asks for it (virtual Mac, macOS
+26.7.1, 2026-12-28). zDesk changes it only for the one-pixel arming around a
+High Performance resize and while the media stream carries the picture.
 
 **`ViewerInfo` (`0x21`) is 66 bytes of numbers.** The published description
 implies version strings; the body is two numeric version triples:
@@ -1151,8 +1240,12 @@ implies version strings; the body is two numeric version triples:
 | OS version | 26.6.2 |
 | capability bitmap | 32 bytes: the server message types the viewer handles |
 
-A mis-sized body makes the Mac swallow the next message and hang silently. A
-version other than 1 is only logged.
+The Mac reads a `ViewerInfo` only once 66 bytes are buffered. A body shorter
+than its declared length leaves it waiting for the rest: it sends nothing more,
+and the connection stays open. One that declares more than it holds takes the
+next message's bytes for the rest, so a following `SetEncryption` pair is lost
+and no rekey comes, though the heartbeats go on. A version other than 1 is only
+logged (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 The daemon reads two bits of the capability bitmap, and reads both as clear until
 a `ViewerInfo` arrives:
@@ -1185,8 +1278,9 @@ past like the others, and it is what keeps a still Mac's connection from ever
 being quiet for long: a Mac that has sent nothing at all for eight seconds, two
 of them missed, is said to be not responding and is sent no input until its
 next byte (`HEARTBEAT_SILENCE` in `src/vnc_apple.rs`,
-[Liveness](architecture.md#liveness)). On a still screen the Mac sends one about
-every two seconds, on Standard and High Performance alike.
+[Liveness](architecture.md#liveness)). On a still screen the Mac sends one every
+2.1 s, on Standard and High Performance alike (virtual Mac, macOS 26.7.1,
+2026-12-28).
 
 **`SetMode` (`0x0a`)** is a type, a pad byte and a `u16` mode:
 - **0:** observe;
@@ -1200,21 +1294,28 @@ observed, assisted or controlled. zDesk sends 1.
 
 **The pasteboard.** `AutoPasteboard` (`0x15`) is eight bytes with a `u16` at
 byte 2: 1 starts the agent watching the Mac's pasteboard, 2 stops it, and any
-other value is ignored. Change notifications need `ViewerInfo`, `SetMode(control)`
-and `AutoPasteboard(start)`, in that order. Both modes send them in the cleartext
-prelude, and a session on a virtual display, High Performance or `ard` with
-`virtual_display = true`, repeats `AutoPasteboard(start)` after each layout. The Mac then signals with `MiscStatus`:
-- command 2: its pasteboard changed;
+other value is ignored. Change notifications need `ViewerInfo` and
+`AutoPasteboard(start)`, in either order, in the cleartext prelude or inside the
+record layer; `SetMode` plays no part. `AutoPasteboard` stays started in the
+Mac's agent after its session ends, so a later session the same agent serves is
+notified without asking, until the agent exits (virtual Mac, macOS 26.7.1,
+2026-12-28). zDesk sends `ViewerInfo`, `SetMode(control)` and
+`AutoPasteboard(start)` in the cleartext prelude in both modes, and a session on
+a virtual display, High Performance or `ard` with `virtual_display = true`,
+repeats `AutoPasteboard(start)` after each layout. The Mac then signals with `MiscStatus`:
+- command 2: its pasteboard changed, which it checks for every 1.5 s;
 - command 3: it needs data for a promised flavor.
 
 Contents travel as a zlib archive (level 9, one sync flush, capped at 100 MB) of
 every flavor of every item. A short text selection can therefore arrive inside
-megabytes of other flavors. zDesk streams the archive, keeps only the text, and
+megabytes of other flavors, as a short text copied beside an image did (virtual
+Mac, macOS 26.7.1, 2026-12-28). zDesk streams the archive, keeps only the text, and
 sends empty text as an item with no flavors, which clears the Mac's pasteboard.
 
 - **The fetch** (`0x0b`) is eight bytes. Bit 0 of byte 1 asks for promises only,
   and the Mac honours it only while `AutoPasteboard` is started. Bytes 4–7 are
-  the viewer's to choose; the Mac echoes them.
+  the viewer's to choose; the Mac echoes them (virtual Mac, macOS 26.7.1,
+  2026-12-28).
 - **The Mac's reply** (`0x1f`) has a 16-byte header:
   - `1f 00`, then the fetch's promises bit in byte 2 and a pad byte;
   - the echoed four bytes;
@@ -1269,9 +1370,11 @@ Read from the daemon, for a reader of Apple's viewer's captures:
 
 Read from Apple's viewer, two server messages that `ViewerInfo`'s capability
 bitmap says the viewer takes, which zDesk reads to their end and drops:
-- **`ServerSentDrag` (`0x20`)** is a drag on the Mac: its file paths and image,
-  from the agent's `SendDragInfoToViewer`. A video dragged onto iTerm on a Mac
-  mini sent one, so it comes for a drag that stays on the Mac. It is a 16-byte
+- **`ServerSentDrag` (`0x20`)** is a drag on the Mac: its file paths and image.
+  It comes for a drag that stays on the Mac, as the drag starts, and an empty
+  one, of length 0, follows at the release. The Mac sends it only to a viewer
+  whose press came as `0x10`, as zDesk's do: a press as a plain pointer event
+  got none (virtual Mac, macOS 26.7.1, 2026-12-28). It is a 16-byte
   header, then the number of bytes its `u32` at offset 12 says. Apple's viewer
   closes the connection when that `u32`, or the one at offset 8, is 100 MiB or
   more.
@@ -1294,7 +1397,8 @@ rectangle in, and the last of zlib, ZRLE and `0x3e8`–`0x3ea` as a lossless one
 Nothing changes the first but another `SetEncodings`. So a viewer listing
 Adaptive's four is sent `0x3f3` and nothing else, and one listing Full's zlib.
 Listing the same codecs again, or ZRLE alone and then Adaptive's again, does not
-start the tiles over: the Mac sends no new quantization tables.
+start the tiles over: the Mac sends no new quantization tables (virtual Mac,
+macOS 26.7.1, 2026-12-28).
 
 **`0x3e8`, `0x3e9` and `0x3ea` are zlib with fewer bits per pixel.** A rectangle
 is a `u32` length and that many bytes of zlib. Each encoding keeps its own deflate
@@ -1315,12 +1419,20 @@ each row and carries half the error to the next pixel, so the picture is dithere
 most 100,000,000, then a body whose first byte says what it is:
 - **0, a full update.**
   - Bytes 1 and 2 are two precisions, and each DCT tile says which it was coded
-    at. The Mac sends 3 and 5 in a session's first picture and 15 and 25 after it.
+    at. The Mac sends 3 and 5 until the first of its sends that leaves more than
+    15,000 bytes queued on the connection. It then picks the pair once, from
+    the link's rate it estimates at that send: 3 and 5 under 130,000 bytes a
+    second, 9 and 12 under 260,000, and 15 and 25 from there up. A screen whose
+    updates never queue that much stays at 3 and 5. On the virtual Mac a
+    detailed screen went to 15 and 25 after its first picture and a screen of
+    flat blocks stayed at 3 and 5, read freely and at 500 kbit/s alike (macOS
+    26.7.1, 2026-12-28).
   - Bytes 3–5 are a big-endian `u24` offset from the body's start to a data stream.
   - A command stream starts at byte 6.
 - **1, a partial update,** which refines the tiles of the last full update.
   - Bytes 1 and 2 are how many chroma coefficients a refined tile gets, for Cr
-    and for Cb, and at most 64; the Mac sends 14 and 19.
+    and for Cb, and at most 64; the Mac always sends 14 and 19 (virtual Mac,
+    macOS 26.7.1, 2026-12-28).
   - One bit stream starts at byte 3 and gives each tile a 2-bit code: 0 leaves the
     tile alone, 1 refines its DCT coefficients, 2 repeats the copy the full update
     made for it, and 3 takes a cached tile.
@@ -1427,35 +1539,28 @@ update works on those.
 
 ### What a Mac sends a viewer that lists them
 
-A probe listed `0x3f3`, `0x3ea`, zlib and ZRLE, as Adaptive does, to a virtual
-Mac in Standard mode at 1280×800, with pushes armed at 33,333, and read its
-socket no faster than a set rate. The same was run listing ZRLE alone.
+A probe listed `0x3f3`, `0x3ea`, zlib and ZRLE, as Adaptive does, to the
+virtual Mac in Standard mode at 1280×800, with pushes armed at 0, and read its
+socket no faster than a set rate, a detailed picture panning for three seconds
+and then still (macOS 26.7.1, 2026-12-28).
 - **Only `0x3f3` came.** One quantization message, before the first picture,
   then full and partial updates.
-- **The first picture is the coarsest,** the whole display in 21–35 kB, where
-  ZRLE's was 660 kB and more.
+- **The first picture is the coarsest,** at 3 and 5.
 - **A changed area comes as a full update, and its refinement after it.** With
-  the socket read freely, or at 2 Mbit/s, partial updates over the same area
-  follow each full one at once, and cost more than it did.
+  the socket read freely, partial updates over the moving area came right after
+  a full one, though not after every one, and cost more than it did.
 - **On a link too slow for that, the refinement waits for the motion.** At
-  500 kbit/s, with a detailed picture panning for three seconds and then still,
-  the full updates took the link while it moved. The refinement came as strips
-  one tile high and as wide as the display, from the top down: about two a
-  second during the motion, about eight a second once it stopped, and the whole
-  display in some twelve seconds. Motion that starts again slows the strips
-  again.
-- **It is the cost that decides, not the rate alone.** A picture whose
-  refinement was cheap was refined whole after every full update at 500 kbit/s
-  too.
+  500 kbit/s the full updates took the link while the picture moved, and the
+  refinement came once it stopped, as large partial updates over the area that
+  had moved. How the refinement comes on a slow link beyond that is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced).
 - **A full update costs the same on any link.** The precisions did not change
   with the rate. What a slow link changes is how many updates there are and
   when the refinement comes.
-- **ZRLE on the same links** moved a sixteenth of the pixels at 2 Mbit/s, and at
-  500 kbit/s delivered its first picture and nothing more in 20 s.
 - **Through zDesk, paced by a browser's painting,** the same: behind a
-  300 kbit/s browser, a screen in constant motion came as about one and a half
-  updates a second, full ones with their refinement among them, where the same
-  screen read freely came as seventy
+  300 kbit/s browser, a screen in constant motion came as a small fraction of
+  the updates the same screen came as read freely, full ones with their
+  refinement among them
   ([A Standard Mac's own picture, passed through](architecture.md#a-standard-macs-own-picture-passed-through)).
 
 ### Full quality's zlib
@@ -1476,7 +1581,8 @@ virtual Mac sent, on its physical display and on a virtual one across a resize.
   four bytes a pixel in the format the session set: blue, green, red and an
   unused byte, for zDesk's little-endian 32-bit one.
 - **A resize does not restart it.** On the virtual display, the rectangles of the
-  new size went on inflating where the old size's left the stream.
+  new size went on inflating where the old size's left the stream (virtual Mac,
+  macOS 26.7.1, 2026-12-28, as every point of this list).
 - **Nothing in it adapts to the link.** zlib is lossless, so the Mac has nothing
   to make coarser: a slow connection takes the same bytes later.
 
@@ -1579,17 +1685,24 @@ The Mac answers with rectangles of encoding 1010, a `u16` size and then:
   a leg. Apple's viewer requires it on audio and video 1, and takes video 2's as
   the Mac having two displays to send; zDesk requires video 2 on exactly when the
   session asked for two. The measured ports were always
-  5900 and 5901, the RFB port and the next, and 5902 for a second display. The viewer receives on the same
+  5900 and 5901, the RFB port and the next, and 5902 for a second display
+  (virtual Mac, macOS 26.7.1, 2026-12-28). The viewer receives on the same
   numbers. The Mac sends message 1 once a stream, for the first `SetEncodings`
   naming 1010, and a later one brings none. It sends it again after each display
   change while that stream lasts, and after each `SetDisplayConfiguration`, one
   asking for the displays already showing included, and never in reply to an
-  offer.
+  offer. Two of its paths can each send it for one display change, so a second
+  message 1 can follow the first within milliseconds, before or just after the
+  answer, or come with the layout that follows the answer. Offered again for
+  it, the Mac started the stream over with a new keyframe (virtual Mac, macOS
+  26.7.1, 2026-12-28).
 - **message 2**, AVConference's answer: the common eight-byte header, `u16`
   lengths for the audio, video 1, and video 2 answer blobs, a zero `u32`, then
   those blobs. zDesk checks that their lengths describe the whole body and
-  that video 2 has a blob exactly when it was offered. The answer sometimes comes twice for one offer.
-  Apple's viewer disregards an answer that comes before message 1.
+  that video 2 has a blob exactly when it was offered. Every offer got one answer
+  (virtual Mac, macOS 26.7.1, 2026-12-28); a second answer to one offer is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). Apple's viewer
+  disregards an answer that comes before message 1.
 - **message 3**, a 16-byte error: the common header, then `u32` type and `u32`
   sub-code. Type 2 answers an offer the Mac could make no configuration
   from. Type 1 with sub-code 1 answers a `SetEncodings` naming 1010 from a
@@ -1604,14 +1717,15 @@ one field, and others in a session that passes the picture:
 
 | Field | Apple's viewer | zDesk | Why |
 |---|---|---|---|
-| `0x1c` flags | 0 | `0x5` | Bit 2 makes the agent capture without the pointer (`send cursor with video 0`). Without it the pointer is drawn into every picture. Bit 0 is 60 fps, which the daemon sets anyway, with bit 1, for a message older than version 2; it does not bound the picture rate, the virtual display's refresh does. It sets the frame rate the stream is configured for, which is 30 or 60 and nothing above: 60 with it, for a display the Mac's encoder can take at 60, judged from its pixel rate over the display's pixels, and 30 without it or for a larger display. The virtual display's refresh rate does not enter it. That rate is what the encoder spaces four strips by ([Rate control](#rate-control)). |
+| `0x1c` flags | 0 | `0x5` | Bit 2 makes the agent capture without the pointer (`send cursor with video 0`). Without it the pointer is drawn into every picture, and a moving pointer brings pictures of its own (virtual Mac, macOS 26.7.1, 2026-12-28). Bit 0 is 60 fps, which the daemon sets anyway, with bit 1, for a message older than version 2; it does not bound the picture rate, the virtual display's refresh does. It sets the frame rate the stream is configured for, which is 30 or 60 and nothing above: 60 with it, for a display the Mac's encoder can take at 60, judged from its pixel rate over the display's pixels, and 30 without it or for a larger display. The virtual display's refresh rate does not enter it. That rate is what the encoder spaces four strips by ([Rate control](#rate-control)). |
 | `tilesPerFrame` (video stream field 6) | 4 | 4 for the HEVC, whatever the display's size; 1 for the H.264, and for an HEVC session a probe asked it of | Four tiles split a frame into strips, each coded as a separate picture ([In strips](#in-strips)), which the page puts together. One tile is one picture of the whole display on the one SSRC. |
 | The video stream's codecs (field 3) | H.264 (123) and HEVC (100) | Both, and H.264 alone for a session started with the H.264 passthrough | Offered both the Mac sends HEVC; offered 123 alone, H.264. |
-| The picture's size (video stream fields 4 and 5) | The display's | The display's | Offered 1864×982 for a 1864×983 display, a physical Mac still sent no H.264 picture of it: the fields do not size the picture, the virtual display does, so a session passing the H.264 asks for one with even sides ([The Mac's H.264](architecture.md#the-macs-h264)). |
+| The picture's size (video stream fields 4 and 5) | The display's | The display's | Offered 1864×982 for a 1864×983 display, a physical Mac still sent no H.264 picture of it (2026-10-19): the fields do not size the picture, the virtual display does, so a session passing the H.264 asks for one with even sides ([The Mac's H.264](architecture.md#the-macs-h264)). |
 
 The video offer names two codecs by their RTP payload numbers, 123 for H.264
 and 100 for HEVC, each with its own feature string. Offered both, the Mac sends
-HEVC. Read from AVConference, which both ends negotiate with:
+HEVC (virtual Mac, macOS 26.7.1, 2026-12-28). Read from AVConference, which
+both ends negotiate with:
 
 - **HEVC comes first.** A screen stream prefers HEVC, then H.264, and the answer
   takes the first of them that both ends list.
@@ -1622,15 +1736,15 @@ HEVC. Read from AVConference, which both ends negotiate with:
 - **The codec does not enter the tile count.** Apple's viewer offers four tiles
   whatever the codec, and the count is negotiated without it
   ([In strips](#in-strips)). Where Apple's viewer is sent H.264, it is sent it in
-  four strips, the layout zDesk no longer asks for (below). Whether Apple's
-  viewer then sees the strips stay busy on a still screen, as below, has not
-  been tried.
+  four strips, the layout zDesk does not ask for (below). Whether Apple's viewer
+  then sees the strips stay busy on a still screen has not been tried.
 
 Offered 123 alone, the Mac sends H.264 instead, as RTP payload type 123 on the
-same leg and under the same keys, with the sound unchanged. On macOS 26.6 at
-1600×1000 with one tile it was High profile, level 4.0, 8-bit 4:2:0, declaring 5
-reference frames and a 13-bit picture order count, and tagged with the HEVC
-stream's colours: Display P3 primaries, sRGB transfer, BT.709 matrix. Its
+same leg and under the same keys, with the sound unchanged. At 1600×1000 with
+one tile it was High profile, level 4.2, 8-bit 4:2:0, declaring 5 reference
+frames and a 13-bit picture order count, and tagged with the HEVC stream's
+colours: Display P3 primaries, sRGB transfer, BT.709 matrix, full range (virtual
+Mac, macOS 26.7.1, 2026-12-28). Its
 parameter sets do not come as NAL units of their own. A keyframe's first packet
 is a unit of type 18 (first byte `0x92`), four bytes and then an MP4 `avc1`
 sample description holding them in its `avcC` box, and the IDR follows as FU-A
@@ -1638,86 +1752,30 @@ fragments; the pictures after it come a packet each. zDesk asks for it, with
 one tile, in a session started with the H.264 passthrough, and passes it to the
 browser ([The Mac's H.264](architecture.md#the-macs-h264)).
 
-A probe that sent no rate reports ran each codec alone against a virtual Mac,
-at 1600×1000 with one tile, for 20 s a run:
-
-| The display | H.264, after the first second | HEVC, after the first second |
-|---|---|---|
-| A 30 fps animation in a quarter of it | 9.2–11.0 Mbit/s | 19.3–21.2 Mbit/s |
-| A detailed picture panning across a window | 20.8 and 21.0 Mbit/s | 20.5 and 20.9 Mbit/s |
+The two encoders' least quantizers differ, 16 for the H.264 and 6 for the HEVC,
+and with no rate reports both sat at them, so the same moving picture is coded
+far finer in HEVC and can cost several times as much: a detailed picture
+panning in one tile cost the HEVC 5 to 7 times the H.264, both at 30 pictures a
+second (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 - **Not known:** whether the H.264 obeys the rate reports the HEVC does
   ([Rate control](#rate-control)).
 
-Passed through the gateway, which sends the rate reports, sessions were run
-with no input at 1440×900 in four strips, before zDesk offered the H.264 one
-tile, and what reached the browser counted
-for 40 s from 25 s into the session. Two pages in full screen held what the
-screen showed: one drawn once and never again, and one with a quarter of the
-screen in a 4 s loop, bars sliding across it.
-
-| | The still page, HEVC | The still page, H.264 | The loop, HEVC | The loop, H.264 |
-|---|---|---|---|---|
-| Runs | two | three | three | three |
-| Over the 40 s | 64 and 91 kbit/s | 257, 396 and 411 kbit/s | 843, 863 and 868 kbit/s | 1020, 1020 and 1021 kbit/s |
-| While pictures came | 77–126 kbit/s | 620–780 kbit/s | 750–1060 kbit/s | 1020–1050 kbit/s |
-| Seconds of the 40 with no picture | 11 and 3 | 21, 12 and 10 | none | none |
-| The session's first 15 s | 0.21 and 0.25 MB | 1.5–1.7 MB | 1.6 MB | 2.3–2.9 MB |
-
-- **A still page is not silent.** The Mac sent 16 to 19 pictures a second of
-  it for a while, then nothing for 5 to 18 s, then began again, in either
-  codec. No keyframe was among them and none was asked for. Each spell is the
-  Mac's repeats after a change of the screen
-  ([Repeats of a still screen](#repeats-of-a-still-screen)), and these runs
-  acknowledged no strip.
-- **The H.264 was the heavier on both pages:** four to six times the HEVC on
-  the still page, while pictures came and in the session's first 15 s alike,
-  and a fifth more on the loop.
-- **The loop came at 30.0 pictures a second** throughout in either codec, the
-  same in each run. The HEVC's rate peaked every fourth second, with the loop.
-  The H.264's did not: it held 1020 kbit/s second after second, as an encoder
-  kept to a rate would, which was not tested.
+Passed through the gateway, which acknowledges the HEVC's strips and sends the
+rate reports, at 1440×900 with no input: on a still page the HEVC's strips went
+silent within 5 s, and the H.264 in one tile sent one picture of a few hundred
+bytes a second; on a loop of bars sliding across a quarter of the screen both
+came at 30 frames a second (virtual Mac, macOS 26.7.1, 2026-12-28).
 
 Offered 123 alone with `tilesPerFrame` 4, the Mac sends the H.264 in four
-strips. zDesk no longer offers it so (see the last point below), and what
-follows is what the Mac sends when it is. The strips are laid out as the
-HEVC's are ([In strips](#in-strips)). At 1600×1000 each was a 1600×256 picture, High profile, level 3.2, under the display's SSRC plus
-the strip's number, a frame's strips sharing its timestamp.
+strips, laid out as the HEVC's are ([In strips](#in-strips)). zDesk offers the
+H.264 one tile, for the reasons below, and rewrites what the Mac's parameter
+sets leave out:
 
-- **One H.264 stream.** The strips share one set of parameter sets, which each
-  strip's keyframe picture carries in its own sample description, and one
-  decoding order number counting across the four SSRCs without a gap. Merged in
-  that order, 15 s under a moving pointer decoded clean in FFmpeg as one stream
-  of strip-sized pictures, and stacked they were the display.
-- **Strips predict from each other.** A keyframe is an IDR of strip 0 and a
-  picture of each other strip that is not an IDR, and each strip decoded on its
-  own named pictures it did not have. The Mac's H.264 encoder enables its
-  long-term-reference mode by default, as it did on both Macs measured. Its reference planner gives all but one
-  of the DPB's slots to long-term references and leaves one short-term
-  reference, from which the common section planner builds the strip's list.
-  That one is the picture immediately before it in the stream's decoding
-  order, another strip, as the slices show. The private HEVC encoder has that
-  mode off and, with more than one section, keeps up to 15 short-term
-  references, enough to name the same strip four and eight pictures back.
-- **The packets carry the order number.** A picture comes as FU-B fragments,
-  every one with the number after its FU header, or as a STAP-B. A keyframe's
-  sample description comes in a packet of its own ahead of the first and the
-  last strips' pictures, and aggregated with the picture in the STAP-B of the
-  two between, seen where those were small. With one tile it is FU-A and
-  single units, and there is no number.
-- **Nothing says the pictures come in decoding order.** The sequence parameter
-  set has a VUI (full range, Display P3 primaries, sRGB transfer, BT.709
-  matrix) and no bitstream restriction, allows 12 reference frames, and each
-  picture's order count is its place in the decoding order, one more than the
-  last. zDesk writes the sequence parameter set out with a bitstream restriction
+- **Nothing says the pictures come in decoding order.** The Mac's sequence
+  parameter set has no bitstream restriction. zDesk writes it out with one
   saying no picture waits to be reordered (`h264_in_decoding_order`), so a
   decoder hands each picture on as it decodes it.
-- **A loss is not recovered from by itself.** A run that lost packets in its
-  third frame and asked for nothing decoded two frames and no picture after
-  them.
-- **A PLI brings a keyframe.** One sent as SRTCP was answered at the next frame
-  by an IDR of strip 0 and a picture of each other strip, each with its
-  description.
 - **The H.264 acknowledgement is lost inside the Mac.** With H.264's
   long-term-reference mode on, the encoder marks a picture with an LTR-specific
   acknowledgement token, while the transmitter reads only the ordinary token.
@@ -1729,9 +1787,8 @@ the strip's number, a frame's strips sharing its timestamp.
   encoder's LTR-specific token. The transmitter
   therefore neither marks the picture with the RTP extension's `0x10` bit nor
   registers its token, and an APP-name-5 acknowledgement has no token to
-  reach. Removing `LTR;` from payload 123's features, turning offer field 7
-  off, and turning field 2 on each left every strip without `0x10` and left its
-  rate unchanged. Only a host-side encoder property changes the mode; the
+  reach: no H.264 picture carried the bit (virtual Mac, macOS 26.7.1,
+  2026-12-28). Only a host-side encoder property changes the mode; the
   transmitter never sets it, so no path from an offer or an RTCP packet does.
   On an Apple silicon Mac, only a host-only preference selects instead the
   legacy software H.264 encoder, which uses the ordinary token, but its
@@ -1739,34 +1796,27 @@ the strip's number, a frame's strips sharing its timestamp.
   consequently cannot acknowledge or request an acknowledged-reference
   refresh of H.264, so a loss costs a keyframe.
 - **A refresh request brings no cheaper H.264 keyframe.** In one tile, at
-  2880×1800 on macvm under a detailed still page with a small counter ticking,
-  a PT 206 format 2 request, naming the size or 0×0, and a PT 192 request
-  naming the size each brought an IDR of 1195 KB and about 89 KB in the next
-  3 s. A PLI brought a coarser IDR of 839 KB and about 457 KB of refinement in
-  the next 3 s. The totals matched, about 1.29 MB, in each of six rounds, and
-  no picture carried the refresh bit. The HEVC's IDR after the same request is
-  the smaller one ([The stream](#the-stream)); the H.264's is the larger
-  burst, so zDesk asks for an H.264 keyframe with a PLI.
-- **On a detailed still picture the strips never settle.** At 1440×900, a
-  full-screen photograph in Chrome on macvm, with the rate target at 58.4
-  Mbit/s throughout, the Mac sent about 17 frames a second in four strips, each
-  strip at the same size frame after frame, 35–56 KB of mostly intra blocks:
-  about 25 Mbit/s for a screen that did not change. Acknowledging each strip's
-  picture changed nothing, by its timestamp or by its decoding order number,
-  and each strip predicts from another's
-  ([Repeats of a still screen](#repeats-of-a-still-screen)). The HEVC's strips
-  repeat too, at about 3.7 Mbit/s, until acknowledged. With one tile the H.264
-  came about a picture a second, settling at pictures under 1 KB, about 0.1
-  Mbit/s, and so zDesk offers the H.264 one tile
-  ([The Mac's H.264](architecture.md#the-macs-h264)). This is not macvm's
-  software encoder alone: a physical Mac's recorded long H.264 strip session
-  averaged 27 Mbit/s and never had a second below 5 Mbit/s, while its HEVC strip
-  session averaged 0.5 Mbit/s.
+  2880×1800 under a detailed still page with a small counter ticking, a PT 206
+  format 2 request, naming the size or 0×0, and a PT 192 request naming the
+  size each brought an IDR, and a PLI brought a coarser one, under a third of
+  their size; no picture carried the refresh bit (virtual Mac, macOS 26.7.1,
+  2026-12-28). The HEVC's answer to the same request is the smaller one
+  ([The stream](#the-stream)); the H.264's is the larger burst, so zDesk asks
+  for an H.264 keyframe with a PLI.
+- **The H.264 in strips never settles on a still screen.** Unacknowledged, each
+  strip goes on predicting from another's
+  ([Repeats of a still screen](#repeats-of-a-still-screen)): a physical Mac's
+  recorded long H.264 strip session averaged 27 Mbit/s and never had a second
+  below 5 Mbit/s, while its HEVC strip session averaged 0.5 Mbit/s (a physical
+  Mac, 2026-10-18 to 2026-10-19). With one tile the H.264 comes about a picture a second on a
+  still screen, each a few hundred bytes (virtual Mac, macOS 26.7.1,
+  2026-12-28), and so zDesk offers the H.264 one tile
+  ([The Mac's H.264](architecture.md#the-macs-h264)).
 
-Seen at 1600×1000 and 2880×1800. Passed through zDesk, Chrome on Linux
-decoded it in its software decoder, and Chrome and Safari on a Mac decoded it;
-a second display and whether the H.264 obeys the rate reports have not been
-tried.
+Seen at 1600×1000 and 2880×1800. Chromium 156 on Linux decoded it in its
+software decoder only, and Chrome 159 and Safari 27 on the virtual Mac decoded
+it under every decoder preference (macOS 26.7.1, 2026-12-28). A second display
+and whether the H.264 obeys the rate reports have not been tried.
 
 The flags are a big-endian `u32`, like the rest of the header: Apple's viewer
 sets its bits and then byte-swaps the word before sending it. A published
@@ -1779,31 +1829,30 @@ byte. Two other bits exist:
 
 **The picture and the sound go together.** A configuration with an empty audio
 offer is refused (`unable to create audio config`, error type 2), and one with an
-empty video offer (`unable to create video config`, the same type). While the
-audio leg runs, the Mac mutes its own sound output: the daemon's log shows the
-output device muted as the stream starts, and the Mac's speakers were measured
-silent. So an `ard-high-performance` session always carries sound and the
-picker offers no choice of it. The stream takes over the Mac's sound, AirPlay included. Standard
+empty video offer (`unable to create video config`, the same type), neither
+answered (virtual Mac, macOS 26.7.1, 2026-12-28). The Mac mutes its speaker when
+the stream starts and unmutes it when the stream ends. So an
+`ard-high-performance` session always carries sound and the picker offers no
+choice of it. The stream takes over the Mac's sound, AirPlay included. Standard
 mode never touches the sound output, so a Mac there plays to its speakers or to
 an AirPlay receiver outside zDesk as usual; in a High Performance session it
-plays nothing to one, which was confirmed on a physical Mac.
+plays nothing to one, which was confirmed on a physical Mac (2026-09-25).
 
 **Ports first.** The Mac sends message 1 and the answer from separate paths, so
 an offer sent before message 1 can be answered before it, and the Mac names its
 ports once for the `SetEncodings` and once per display change, never again for an
-offer made in its place. zDesk therefore offers once for each message 1, as
+offer made in its place (virtual Mac, macOS 26.7.1, 2026-12-28). zDesk therefore offers once for each message 1, as
 Apple's viewer does. Apple's viewer offers as soon as message 1 arrives, for
 the screen configuration it already holds. zDesk also waits until the current
 display's layout is known and no display change or earlier offer is
 outstanding.
 
-**One offer at a time.** A second `0x1c` sent while the first one's capture was
-still starting left the capture failed (`didStart: 0 error: 32000`). When the
-virtual display was deallocated at the end of that session, WindowServer aborted
-in `WSSelectiveSharingUpdateDisplayStreamSurface` and logged the console user
-out. zDesk therefore has one offer out at a time, and sends no display change
-while an offer is unanswered. An offer left unanswered ends the session with the
-other failures (see [Liveness](#the-stream)).
+**One offer at a time.** zDesk has one offer out at a time, and sends no display
+change while an offer is unanswered: two offers close together were each
+answered on the virtual Mac (macOS 26.7.1, 2026-12-28), and what a second one
+sent while the first one's capture was starting does to the Mac is
+[not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). An offer left
+unanswered ends the session with the other failures (see [Liveness](#the-stream)).
 
 ### The stream
 
@@ -1811,7 +1860,8 @@ other failures (see [Liveness](#the-stream)).
   `0x9301` or `0x9311` holding the picture's packet count and a frame counter.
   Its second byte is bits: `0x01` when the count and the counter follow, `0x10`
   on a picture the Mac keeps for an acknowledgement, and `0x20` on a refresh
-  picture (below), as in `0x9331`. The refresh bit is all zDesk reads of it. The marker bit ends a picture. RFC 7798 packetization:
+  picture (below), as in `0x9331`, which came on every refresh picture and on
+  nothing else (virtual Mac, macOS 26.7.1, 2026-12-28). The refresh bit is all zDesk reads of it. The marker bit ends a picture. RFC 7798 packetization:
   single NAL units, aggregation packets, fragmentation units. A stream of
   four tiles differs: see [In strips](#in-strips).
 - **HEVC.** Range Extensions profile, 8-bit 4:4:4, full-range BT.709 matrix, sRGB
@@ -1821,69 +1871,79 @@ other failures (see [Liveness](#the-stream)).
   the picture's, and above what the picture needs: level 5.0 (`hev1.4.10.L150.BE.8`)
   at 1440×900 and 1600×1000, Main tier 5.1 (`L153`) at 2880×1800, whole or in
   strips, and High tier 5.1 (`H153`) at 3840×2160, the largest the virtual display
-  makes, where each strip is 3840×544. The page asks its decoder about that
-  largest string once, at load (`frontend/src/appleMedia.ts`); Chrome 155 and
-  Safari 27 on the virtual Mac decoded the 4K strips under all three strings
-  alike. The browser decodes it, in its own decoder or the page's
+  makes, where each strip is 3840×544 (virtual Mac, macOS 26.7.1, 2026-12-28).
+  The page asks its decoder about that largest string once, at load
+  (`frontend/src/appleMedia.ts`); Chrome 159, in hardware only, and Safari 27 on
+  the virtual Mac decoded the 4K strips under all three strings alike
+  (2026-12-28). The browser decodes it, in its own decoder or the page's
   software one; a unit it fails to decode brings a keyframe request.
 - **Rate.** A picture goes out when the screen changes, at most once per refresh
   of the virtual display. Under a full-screen animation, a 60 Hz display sent
   about 57 pictures a second, with the `0x1c` 60 fps flag or without it, and the
   Mac logged `viewer set refreshRate 60` either way, and `encode frame rate 60`,
   its encoder's capability rather than the stream's setting.
-  A 30 Hz mode sent 30.0, across resizes, and logged `viewer set refreshRate 30`.
+  A 30 Hz mode sent 30 a second, across resizes, and logged `viewer set
+  refreshRate 30` (virtual Mac, macOS 26.7.1, 2026-12-28).
   zDesk asks for 30 Hz, because the browser is sent 30 frames a second and
   every picture has to be decoded whether it is shown or not. A still screen
   sends repeats for some 20 s after each change, as many as the stream does not
   drop, and then nothing
   ([Repeats of a still screen](#repeats-of-a-still-screen)), while the Mac's
-  sender reports go on. The receiver's debug log reports the
-  pictures a second every 10 seconds.
-- **Receiving.** The Mac sends each picture as one burst at the link's speed. On
-  macvm at 3200×2000, over 40 s of video with two display changes, a socket with
-  Linux's default 208 KB receive buffer lost 9% of a passed stream's datagrams and
-  56% of a decoded one's, keyframe fragments among them, until a display never had
-  its first picture and the session ended. A receiver on a thread of its own,
-  apart from the RFB connection's, still lost 16–23% and ended the same way, so
-  the burst outruns the buffer however promptly it is read. zDesk asks for 4 MB
-  on the video's socket, and with it granted the same runs lost none, the receiver
-  sharing the engine's thread. Linux grants no more than `net.core.rmem_max`, and
-  the log warns when it grants less.
+  sender reports go on (virtual Mac, macOS 26.7.1, 2026-12-28). The receiver's
+  debug log reports the pictures a second every 10 seconds.
+- **Receiving.** The Mac sends each picture as one burst at the link's speed,
+  and the burst outruns a socket's default receive buffer however promptly it is
+  read. At 3200×2000, over video with two display changes, a receiver with
+  Linux's default buffer lost 3.1% of the picture's datagrams, and one with 4 MB
+  none (virtual Mac, macOS 26.7.1, 2026-12-28); a lost keyframe fragment can
+  leave a display without its first picture, which ends the session. zDesk asks
+  for 4 MB on the video's socket. Linux grants no more than `net.core.rmem_max`,
+  and the log warns when it grants less.
 - **SRTP.** AES-256 counter mode with an HMAC-SHA1-80 tag, keyed by RFC 3711 from
   the 46-byte masters in the offer. Received packets use the server-to-viewer
   key; this side's SRTCP uses viewer-to-server. The Mac's own reports are SRTCP
-  under its key: a sender report on each leg about once a second, media or not,
-  authenticated for liveness and never decrypted. An authentic packet no newer
+  under its key: a sender report on each leg once a second, media or not
+  (virtual Mac, macOS 26.7.1, 2026-12-28), authenticated for liveness and never
+  decrypted. An authentic packet no newer
   than one already received, a duplicate or a straggler, is dropped on both
   legs.
 - **RTCP.** The viewer sends a receiver report on both legs every second. A PLI or
-  FIR brings an IDR within about 30 ms. Besides sender and receiver reports, the
+  FIR brings an IDR with the next frame the Mac's capture hands its encoder: on a
+  screen still sending repeats that is within about a tenth of a second, and on
+  one past its repeats it waits for the screen's next change (virtual Mac, macOS
+  26.7.1, 2026-12-28). zDesk's request again every 500 ms, below, covers the
+  wait. Besides sender and receiver reports, the
   Mac accepts a compound packet that starts with PT 192, 193, 204, 205 or 206.
   - **The Mac reads a datagram only from the viewer's SSRC.** The sender SSRC
     of its first packet must be the one the viewer's video offer names; a
     datagram naming any other, the Mac's own stream SSRC included, is dropped
     before its packets are read, and nothing is logged. This holds for every
     report and request, `RCTL` among them. Only the first packet is checked:
-    the rest of a compound packet is read whatever SSRC it names.
+    the rest of a compound packet is read whatever SSRC it names (virtual Mac,
+    macOS 26.7.1, 2026-12-28). A PLI sent in the clear is dropped the same way.
   - **The Mac does not retransmit.** Every stream it configures has
     retransmission off. It reads a Generic NACK (PT 205, FMT 1) from the
     viewer's SSRC and resends nothing: it resends a packet only while the
     round-trip time it holds for the picture leg is under 200 ms, and that time
-    stays at the 250 ms it starts from. Neither `RCTL` nor receiver reports with
-    report blocks moved it. Nine NACKs of 17 packets each, in a session of four
-    strips, brought no packet a second time. zDesk sends no NACK.
+    stays at the 250 ms it starts from. Nine NACKs of 17 packets each, in a
+    session of four strips, brought no packet a second time, and the Mac logged
+    that round-trip time throughout (virtual Mac, macOS 26.7.1, 2026-12-28).
+    `RCTL` and receiver reports with report blocks did not move it either
+    (virtual Mac, 2026-10-14). zDesk sends no NACK.
   - **The Mac drops a keyframe request made too soon.** It keeps the time of the
-    last keyframe it made, which starts at the stream's own start, and discards
-    a PLI or FIR that comes sooner after it than a least gap: 1 s for a stream
-    of one tile, 10 ms for one of more. It logs
+    last keyframe request it accepted and discards a PLI or FIR that comes
+    sooner after it than a least gap: 1 s for a stream of one tile, 10 ms for
+    one of more. It logs
     `Request key frame too soon, discard` and sends nothing, and nothing later
     makes up for the request. Several requests in one datagram therefore bring
-    one keyframe, and the rest are discarded so.
+    one keyframe, and the rest are discarded so (virtual Mac, macOS 26.7.1,
+    2026-12-28).
   - **AVConference's FIR** has two forms, chosen by a per-stream setting: RFC
     5104's (PT 206, FMT 4) and its own PT 192. The PT 192 form is the sender's
     SSRC and a list of 16-bit values, not RFC 2032's FIR, which is what a
     published description calls it. The list may be empty: `80 c0 00 01` and
-    the viewer's SSRC bring an IDR as a PLI does, with one tile and with four.
+    the viewer's SSRC bring an IDR as a PLI does, with one tile and with four
+    (virtual Mac, macOS 26.7.1, 2026-12-28).
     A published description sends the same packet with the Mac's stream SSRC
     and reports an IDR for it; the Mac drops that packet as above, and the IDR
     came from the FIR and PLI the description sends in the same datagram.
@@ -1897,22 +1957,24 @@ other failures (see [Liveness](#the-stream)).
     PT 192 request is checked against its size. The Mac answers with a refresh
     picture: an ordinary picture predicted from the acknowledged one, marked by
     the header extension's refresh bit, which a decoder that kept every acknowledged picture goes on
-    from. The pictures between the loss and it predict from what was lost.
-    Without an acknowledged picture the same request brings an IDR, as it did
-    3 s into a stream that had been acknowledged throughout; that IDR, and the
-    one a PT 192 request naming the size brings, came at about 27 KB where a
-    PLI's and an RFC 5104 FIR's came at about 110 KB, on a 1600×1000 display
-    the encoder had spent seconds refining. The request is subject to the
-    least gap above. A PLI and a FIR bring an IDR whatever was acknowledged.
+    from. The pictures between the loss and it predict from what was lost. A
+    PT 192 request naming the size brings the same refresh picture. The refresh
+    picture came at a few hundred bytes where a PLI's and a FIR's IDR came at
+    hundreds of KB, and a stream whose dropped pictures were each answered by
+    one decoded with no error (virtual Mac, macOS 26.7.1, 2026-12-28).
+    Without an acknowledged picture the same requests bring an IDR, and a
+    smaller one than a PLI's or a FIR's: under half of theirs, on a detailed
+    1600×1000 display (virtual Mac, macOS 26.7.1, 2026-12-28). The first
+    refresh request of an acknowledged stream also brought an IDR, for a reason
+    [not established](apple-vnc-889-unconfirmed.md#seen-not-established). The
+    request is subject to the least gap above. A PLI, a FIR and an empty PT 192
+    bring an IDR whatever was acknowledged.
   - **zDesk acknowledges every HEVC picture that it hands on,** a strip's by
     its decoding order number
     ([Repeats of a still screen](#repeats-of-a-still-screen)), and in a stream
     of one tile, after lost packets, asks for a refresh and drops pictures
-    until the marked one or an IDR. Measured while the gateway still decoded
-    the stream: with 0.3% of the picture's packets dropped on the way to it,
-    the Mac's encoder logged three refreshes and no IDR after the stream's
-    first, and no picture failed to decode. A browser decoding a passed stream
-    across a refresh has not been watched.
+    until the marked one or an IDR. A browser decoding a passed stream across
+    a refresh has not been watched.
   - **zDesk sends a PLI** where whoever is shown the stream has nothing left
     to predict from: when a stream starts without an IDR (the first packets
     can arrive before the socket is bound), when a display comes back into
@@ -1930,24 +1992,31 @@ other failures (see [Liveness](#the-stream)).
   stream an authentic
   packet, SRTP or SRTCP, on each leg every 48 s, 16 of Apple's 3-second
   timeouts. Apple's viewer times each leg from the last RTCP packet it
-  received, not from pictures, which a still screen stops. The Mac's
+  received, not from pictures, which a still screen stops, and disconnects
+  after more than two timeouts at the start and 16 in a running stream. The Mac
+  itself never ends a stream for packets that stop coming from the viewer: its
+  own timeout only logs. The Mac's
   once-a-second reports keep both legs alive, and the sound leg also sends a
-  packet every 10 ms whether or not anything plays. Past any of them, the
+  packet every 10 ms whether or not anything plays (virtual Mac, macOS 26.7.1,
+  2026-12-28). Past any of them, the
   session ends, as it does when the Mac refuses the offer (message 3)
   and when the receiver fails, on a socket error or a browser link
   that stops. A display change stops the stream and owes nothing
   until its own offer, except the answer to an offer still out. When the Mac
-  names its ports and nothing arrives within 5 s, the log names the port and the
-  likely firewall or NAT.
+  names its ports and nothing arrives on a leg within 5 s of its start, the log
+  names the port and the likely firewall or NAT. A running stream whose packets
+  stop is noticed only by the 48 s above, or at the next offer's 10 s wait: with
+  the Mac's UDP dropped on the gateway's host, the session ended 10 s after the
+  next offer, with the firewall-or-NAT message (2026-12-28).
 
 
 #### In strips
 
 Offered `tilesPerFrame` 4, as Apple's viewer offers it, the Mac answers 4 and
 sends the display in four strips. Seen on the virtual Mac, at sizes from
-160×120 to 3840×2160. The Mac's own count for Screen Sharing is 4, a constant that
+1280×800 to 3840×2160 (macOS 26.7.1, 2026-12-28). The Mac's own count for Screen Sharing is 4, a constant that
 neither the display's size, the Mac's hardware nor the codec enters, and it answers the
-lesser of that and the offer's:
+lesser of that and the offer's (virtual Mac, macOS 26.7.1, 2026-12-28):
 
 | Offered `tilesPerFrame` | The Mac's answer | What it sends |
 |---|---|---|
@@ -1956,15 +2025,16 @@ lesser of that and the offer's:
 | 1, or the field left out | The field left out | One picture of the whole display on the one SSRC |
 | 0 | No answer, and the media stream's error message | Nothing |
 
-Offered 4, the Mac never answers or sends fewer, whatever the display: where
-four strips do not fit it sends no picture at all (below).
+Offered 4, the Mac never answers or sends fewer, whatever the display.
 
 - **The strips.** Each is the display's whole width and a quarter of its
   height, in whole rows, rounded up to a multiple of 16: 208, 240, 256 and 272
   rows for displays of 800, 900, 1000 and 1080. They lie top to bottom a
   strip's height apart, so the last runs past the display's last row, and what
   it holds there is not picture. The parameter sets give the strip's size and
-  declare no cropping.
+  declare no cropping of its rows; a width that is not a multiple of 16 is
+  coded to the next one and cropped, a 1334-wide strip as 1344 (virtual Mac,
+  macOS 26.7.1, 2026-12-28).
 - **A height one to three rows over a multiple of 64 is cut short.** The
   quarter is rounded down before it is rounded up to 16, so the strips of an
   834-row display are 208 rows and those of a 1730-row one 432, and the four
@@ -1974,44 +2044,24 @@ four strips do not fit it sends no picture at all (below).
   the strip's number, from 0, on the display's port and under its key, each
   SSRC with sequence numbers of its own, and so a rollover counter of its own.
   The strips of one frame share its timestamp and the header extension's frame
-  counter, and the marker bit ends each strip's picture.
-- **Displays below the supported minimum can get no picture.** Every height
-  here is under 180 rows, far below the least display Apple's viewer and
-  zDesk ask for, 800×600 points, 600 rows at 1x
-  ([The High Performance virtual display](#the-high-performance-virtual-display)),
-  and below any minimum near it: 640×480 would be 480 rows. Such displays are
-  not supported. The gateway raises a size under 800×600 points to it, so they never
-  come in a session, and what follows was found only by probing the virtual
-  Mac below the minimum. It is kept as a record of the Mac's behaviour, and
-  nothing in the gateway or the page depends on it.
-
-  The Mac's encoder takes the count as it was negotiated and does not lower
-  it for a display too low for it. It cuts each strip from the frame at the
-  strip's number times the strip's height, and refuses a strip whose first row
-  would lie past the frame's last. So where three strips are taller than the
-  display, the Mac answers the offer with 4, its encoder fails every frame
-  (`Offset is outside frame dimensions` and `Encoder failed to create tile id
-  3` in the Mac's log, then `VCPCompressionSessionEncodeFrame failed`, error
-  -12902), and no picture packet is sent. Those are the heights under 48 rows,
-  68 to 95 and 132 to 143, and none from 144 up. Seen on both sides of each
-  edge: 46, 68, 94, 132 and 142 rows brought no packet, and 48, 66, 96, 130
-  and 144 brought four strips, as 80, 90 and 136 had failed and 64, 100, 104,
-  112, 120 and 128 worked. An offer of one tile brings the picture at a
-  failing height. A last strip that starts exactly at the end passes the check
-  and is sent, with nothing of the display in it, as at 48, 96 and 144 rows.
-
-  None of it can happen at a supported size. A strip is a quarter of the
-  height rounded up by at most 15 rows, so three strips reach the display's
-  end only where those 15 rows are a twelfth of its height or more: under 180
-  rows. Every supported display has a last strip that starts within it.
-- **The Mac says it sends none, and only that.** Nothing of the failure
-  reaches the wire as an error: the answer is 4, no media-stream error message
-  follows (none in 70 s), and the sound runs. What the Mac does say is in its
-  own report on the picture's leg. A stream that sends pictures reports as a
-  sender (RTCP type 200); the failing one reports once a second as a receiver
-  (type 201), which is what a sender that has sent nothing sends. A working
-  stream reports as a receiver too, behind a still screen, but only after its
-  first picture.
+  counter, and the marker bit ends each strip's picture (virtual Mac, macOS
+  26.7.1, 2026-12-28).
+- **A display too low for four strips gets no picture.** The Mac's encoder
+  takes the count as it was negotiated and does not lower it for a display too
+  low for it: it cuts each strip from the frame at the strip's number times the
+  strip's height, and refuses a strip whose first row would lie past the
+  frame's last. A strip is a quarter of the height rounded up by at most 15
+  rows, so that can happen only under 180 rows, far below the least display
+  Apple's viewer and zDesk ask for, 800×600 points
+  ([The High Performance virtual display](#the-high-performance-virtual-display)).
+  The gateway raises a size under 800×600 points to it, so such a display never
+  comes in a session.
+- **A picture the Mac withholds is said only in its reports.** A stream that
+  sends pictures reports as a sender (RTCP type 200); one that has sent nothing
+  reports as a receiver (type 201). At every supported size the picture's leg
+  sent only sender reports, behind a still screen too (virtual Mac, macOS
+  26.7.1, 2026-12-28); a receiver report from a working stream behind a still
+  screen is [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced).
 - **zDesk takes the Mac's word.** It offers four tiles at every size and
   holds no list of heights. A receiver's report on a display's leg, from a
   stream that has brought no picture of the display since its offer and has
@@ -2025,16 +2075,19 @@ four strips do not fit it sends no picture at all (below).
   suggests another size, and the HEVC to a session passing the H.264 to a
   browser that takes the HEVC as well, naming
   no direction to resize in: the one case seen at a supported size was a
-  physical Mac's whole H.264 of a display with an odd side, which a session
-  passing the H.264 no longer asks for
+  physical Mac's whole H.264 of a display with an odd side (2026-10-19), which
+  a session passing the H.264 no longer asks for
   ([The Mac's H.264](architecture.md#the-macs-h264)). It lifts at the display's next offer, which a resize
   brings, at a picture, or at a sender's report. The leg still owes its
   reports.
 - **Only what changed.** A frame carries the strips that changed and no
-  others. Under a moving pointer and a clock, 112 of 648 frames carried all
-  four. Nothing in a packet says how many strips a frame has.
+  others: under a moving pointer and a clock, acknowledged, the clock's strip
+  came in every frame and the others only where the pointer passed (virtual
+  Mac, macOS 26.7.1, 2026-12-28). Nothing in a packet says how many strips a
+  frame has.
 - **One HEVC stream.** The strips share one set of parameter sets and one
-  decoding order.
+  decoding order (virtual Mac, macOS 26.7.1, 2026-12-28, as each point of this
+  list below it).
   Every packet carries a 16-bit decoding order number, which counts each
   strip's picture across all four SSRCs without a gap, and a picture's order
   count is its place in that order. Merged in that order the pictures decode
@@ -2043,20 +2096,18 @@ four strips do not fit it sends no picture at all (below).
   strip number the gateway passes it with.
 - **Strips predict from each other at a keyframe.** A keyframe is an IDR of
   strip 0 followed by an intra picture of each other strip, not an IDR, at
-  the same timestamp. After it a strip's pictures name two earlier ones of the
-  same strip, but among the first eight pictures of a stream nine references
-  named another strip's. Strip 1 decoded on its own carried a grey band from
-  its second picture to the end of a 15 s capture that decoded clean as one
-  stream. Four decoders, one a strip, do not decode it.
+  the same timestamp, and strips name each other's pictures as references.
+  Strip 1 decoded on its own failed to the end of a capture that decoded clean
+  as one stream. Four decoders, one a strip, do not decode it.
 - **The numbers are not laid out as RFC 7798 says.** An aggregation packet has
   one `DONL`, after the payload header, and no `DOND` between its units. Every
   fragment of a fragmented unit has the `DONL` after its FU header, not the
   first fragment alone.
 - **No refresh pictures.** The parameter sets declare no long-term reference
   pictures (`long_term_ref_pics_present_flag` 0), which is what a refresh
-  predicts from in a stream of one tile. A PLI sent as SRTCP brought the
-  keyframe above in 28 ms; one sent in the clear, in another run, brought
-  nothing.
+  predicts from in a stream of one tile, though a stream of one tile declares
+  none either and its refresh pictures work. A PLI sent as SRTCP brought the
+  keyframe above; one sent in the clear brought nothing.
 - **zDesk takes any gap as the loss of everything since the last keyframe.**
   A packet missing from one strip's sequence, or a picture missing from the
   decoding order, drops every strip's pictures until strip 0's next IDR, and a
@@ -2067,7 +2118,8 @@ four strips do not fit it sends no picture at all (below).
   many its frame has, so the gateway holds the latest strip until the next
   frame's first strip arrives, the fourth strip of the frame is taken, or 8 ms
   pass with no strip, and passes it on marked as its frame's last: the Mac
-  codes a frame's strips one after another, and they arrived up to 7 ms apart.
+  codes a frame's strips one after another, and they came in order, strip 0 to
+  strip 3, in every frame (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **A passed stream is in strips too.** Each strip goes out as a unit of its
   own, in the decoding order, under the display's size, with its number and
   whether it is the last of its frame, decided by the strip that follows it or
@@ -2075,8 +2127,10 @@ four strips do not fit it sends no picture at all (below).
   it at each frame's last strip: in its own decoder, where the browser's own
   refuses the HEVC, and otherwise from the pictures the browser's
   `VideoDecoder` outputs, one a strip, each drawn whole under a clip of the
-  display: WebKit's canvas reads no source rectangle of a `VideoFrame`, and a
-  last strip cut by one came squeezed, with the rows past the display in it.
+  display: WebKit's canvas reads no source rectangle of a `VideoFrame`, a
+  decoded one or one made from a canvas, and a last strip cut by one came
+  squeezed, with the rows past the display in it, where Chrome honoured the
+  rectangle (Safari 27 and Chrome 159 on the virtual Mac, 2026-12-28).
   A probe can ask for one tile instead (`Choices::whole`)
   ([Apple's media stream, passed through](architecture.md#apples-media-stream-passed-through)).
 
@@ -2090,15 +2144,16 @@ last captured frame and marks it as a repeat. The count is the capture's own
 default, not a limit negotiated with the viewer, and no offer or RTCP message
 changes it. What goes out of the repeats is the encoder's to decide, and it
 decides by the tile count. Read from the Mac's transmitter and encoders, and
-measured on macvm at 1440×900 under a full-screen still page, from the
-encoder's statistics, which the Mac logs once a second:
+measured on the virtual Mac at 1440×900 under a full-screen still page, from
+the encoder's statistics, which the Mac logs once a second (macOS 26.7.1,
+2026-12-28):
 
-| The stream | Repeats sent | The picture's rate during them |
-|---|---|---|
-| H.264, one tile | about one a second | about 7 kbit/s |
-| HEVC, four strips, not acknowledged | every one, four strips about 18 times a second | 3.3–4.9 Mbit/s |
-| HEVC, four strips, each strip picture acknowledged by its decoding order number | none, from about 2 s after the change | nothing |
-| H.264, four strips, which cannot be acknowledged | every one | about 25 Mbit/s |
+| The stream | Repeats sent |
+|---|---|
+| H.264, one tile | about one a second, each a few hundred bytes |
+| HEVC, four strips, not acknowledged | every one, all four strips, refining to quantizer 6, for the 20 s |
+| HEVC, four strips, acknowledged by their timestamps | the same as not acknowledged |
+| HEVC, four strips, each strip picture acknowledged by its decoding order number | none, from a few seconds after the change |
 
 - **A dropped repeat still counts as encoded in the Mac's statistics.** The
   encoder produces no coded picture for it, but its callback increments the
@@ -2123,23 +2178,20 @@ encoder's statistics, which the Mac logs once a second:
   RTP timestamp, which the four strips of a frame share. The acknowledgement is
   the APP packet of [The stream](#the-stream) with the number, zero-extended,
   where one of one tile has the timestamp. One carrying the timestamp matches
-  nothing and is dropped, as four a frame of them were. Apple's viewer
-  acknowledges each tile picture it decodes, by what the Mac filed it under.
-- **An acknowledged still screen settles coarser.** Its repeats stop at a
-  picture of quantizer 22 or so, which came at about 40 dB PSNR against the
-  quantizer-6 picture that unacknowledged strips refine the same screen to.
+  nothing and is dropped. Apple's viewer acknowledges each tile picture it
+  decodes, by what the Mac filed it under.
+- **An acknowledged still screen settles coarser** than the quantizer-6
+  picture that unacknowledged strips refine the same screen to: its repeats
+  stop once a picture of quantizer 22 or finer has gone out.
 - **H.264 strips cannot be acknowledged.** The H.264 encoder asks with the
   LTR-specific token, but the transmitter reads only the ordinary token. None
   of the packets therefore carries the
   `0x10` bit or has its token registered, so nothing matches an
   acknowledgement, by either value; the reverse path has the same mismatch
   between LTR-specific and ordinary acknowledgements. The same encoder mode
-  leaves one short-term reference. Each strip picture consequently predicts
-  from the picture before it in the decoding order, another strip's: the
-  picture parameter set allows one, no slice asks for more, and each slice's
-  list names that picture. A repeat is so coded mostly intra. The feature
-  string, offer fields 7 and 2, and every RTCP request tested leave the encoder
-  mode unchanged; one whole H.264 picture is the viewer-side escape.
+  leaves one short-term reference, so each strip picture predicts from the
+  picture before it in the decoding order, another strip's, and a repeat is
+  coded mostly intra. One whole H.264 picture is the viewer-side escape.
 - **zDesk acknowledges each HEVC strip picture it hands on by its decoding
   order number,** as it acknowledges a picture of one tile by its timestamp,
   and offers the H.264 one tile, whose repeats the Mac drops on its clock.
@@ -2161,20 +2213,25 @@ the profile's 60 Mbit/s and the offer's entry. An entry can only lower the
 ceiling, and nothing the viewer sends raises it. The controller's targets are
 steps of a fixed table: the floor is its step at or above 20 Mbit/s, 20,771
 kbit/s, and the highest target is 58,448 kbit/s, the top of the table for this
-mode. The daemon logs the controller's state every 5 s:
-target, cap, measured bitrate, round-trip time, one-way delay and loss.
+mode, with 24,080, 27,915, 32,362, 37,517, 43,493 and 50,421 between. The
+daemon logs the controller's state every 5 s: target, cap, measured bitrate,
+round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
+2026-12-28).
 
 - **The target is a bound.** It is the most the encoder may spend, not what
   the stream carries, and the floor is the lowest target, not the lowest rate.
   What the stream carries follows how much of the screen changes: a picture
   goes out only when something does ([The stream](#the-stream)), and codes
   only what changed. A screen with little movement, typing or a small
-  animation as much as a still one, comes at about 1 Mbit/s under a
-  target of 20 Mbit/s or more. The stream reaches the target only while enough
-  of the screen moves to spend it, as under video or a full-screen animation.
+  animation as much as a still one, comes far under a target of 20 Mbit/s or
+  more, and so did full-screen page animations, coded at the encoder's least
+  quantizer; full-screen video spent the whole target (virtual Mac, macOS
+  26.7.1, 2026-12-28). Whether a full-screen animation reaches the target is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced).
 - **The report.** An RTCP APP packet named `RCTL` with a 20-byte payload, sent
   on the picture's leg as SRTCP. It must be the only packet in its datagram: the
-  Mac rejects one inside a compound packet as a bad APP packet. The payload is
+  Mac rejects one inside a compound packet as a bad APP packet, and its target
+  then stays at the floor (virtual Mac, macOS 26.7.1, 2026-12-28). The payload is
   big-endian:
 
   ```text
@@ -2200,34 +2257,46 @@ target, cap, measured bitrate, round-trip time, one-way delay and loss.
   leg's 24 kHz RTP timestamp shifted right by 8, about 94 entries a second, and
   takes the round-trip time from the echo and the hold time after it. An echo
   that matches nothing logs a missing send-history element and leaves the
-  controller without a round-trip time or a measured bitrate. The received count
-  is a running one: a count per report reads as total loss.
-- **What moves it.** The one-way delay and the bursty-loss field, nothing else.
-  With the delay low, the target rose from the floor to near the cap within
-  about 3 s. A delay of 300 ms held it at the floor from the start, and after a
-  clean start walked it from 58.4 to 20.8 Mbit/s in steps over about 10 s, with
-  the encoder following each step. A bursty loss of 5 or more sends it to the
-  floor at once: under a terminal flood the target went from 58.4 to 20.8 Mbit/s
-  within 5 s, and the stream from about 55 to 20 Mbit/s. A bursty loss of 1, 3 or
-  4 for a minute moved nothing. Once the bursty loss stopped, the target climbed
-  back to 58.4 Mbit/s in steps over about 20 s.
-- **What does not move it.** Loss in the received count does not. A count
-  reporting 44% lost for 30 s, or 30% for two minutes, left the target at 58.4
-  Mbit/s, though the controller showed it. The bandwidth estimate moved nothing
-  either. A TMMBR asking for 2
-  Mbit/s changed nothing and was not answered. Read from the code, the Mac takes
-  a temporary maximum only between the floor and the ceiling.
+  controller without a round-trip time or a measured bitrate, though the target
+  still climbs. The received count is a running one: a count per report reads
+  as total loss (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **What moves it.** Three fields: the one-way delay, the bursty-loss field and
+  the bandwidth estimate. With the delay low, the target rose from the floor to
+  the top tier by tier within a second of the first report. A delay held
+  constant or growing walks it down: 300 ms held it at the floor from the
+  start, and after a clean start walked it down a tier every 2 s to the floor,
+  the encoder following each step. A bursty loss above 4 walks it down a tier a
+  report, to the floor within a third of a second; one of 1, 3 or 4 moves
+  nothing. The bandwidth estimate is a ceiling, down to the floor: the target
+  steps down a tier every 2 s while the estimate is below the next tier up, so
+  an estimate of 30,000 kbit/s settled it at 27,915 and one of 10,000 or 2,000
+  took it to the floor. Once each stopped, the target climbed back a tier
+  about every 2 s to the top (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **A delay that slowly falls does not move it.** A delay of 370 ms drifting
+  down by about a millisecond a second left the target at the top. That is
+  what the receiver's delay below reports for a queue standing at a
+  bottleneck, its long average creeping toward the lag, so on a link shaped to
+  30 Mbit/s with zDesk's own reports the target went back to the top and held,
+  while the encoder sent more than the link carried and the link dropped the
+  rest (virtual Mac, macOS 26.7.1, 2026-12-28).
+- **What does not move it.** Loss in the received count does not, nor the
+  link's own loss. A count reporting 44% lost for 30 s, or 30% for two minutes,
+  and 40% of the picture's datagrams dropped on the way left the target at the
+  top, though the controller showed the loss. A TMMBR asking for 2 or 30 Mbit/s
+  changed nothing and was not answered (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **Nothing takes it below the floor.** Read from the code, the controller
-  stops at the floor on every way down: a growing delay, a bursty loss or a
-  loss event. A delay reported from the browser rather than the gateway would
+  stops at the floor on every way down: a growing delay, a bursty loss, a low
+  bandwidth estimate or a loss event. A delay reported from the browser rather than the gateway would
   therefore move the target only while the browser's link carries more than
   about 21 Mbit/s. Only the offer's entry takes the stream lower, and it holds
   for the whole stream it offers, as below.
 - **Without reports it stands still.** The controller computes a new target
   only when a report arrives; receiver reports do not count. Reports stopped
-  mid-session left the target where it was, 58.4 Mbit/s for 30 s, and 27.9
-  Mbit/s for 45 s when they stopped while a reported delay was walking it
-  down. It neither recovered nor fell to the floor.
+  mid-session left the target where it was, at the top for 30 s, and at
+  32,362 kbit/s for 45 s when they stopped while a reported delay was walking
+  it down, and the rest of the controller's state with it; the encoder went on
+  at that target. It neither recovered nor fell to the floor (virtual Mac,
+  macOS 26.7.1, 2026-12-28).
 - **The receiver's delay.** Apple's receiver takes one sample per picture, from
   its first packet: the lag is the packet's arrival less its RTP timestamp at
   24 kHz, both counted from the stream's first picture, so no clock is shared
@@ -2245,56 +2314,65 @@ target, cap, measured bitrate, round-trip time, one-way delay and loss.
   makes the cap the ceiling, as measured at 40, 15 and 8 Mbit/s. Deleting it
   leaves a ceiling of 0, even with a 40 Mbit/s entry for other connections
   left: the encoder is given a bitrate of 0, fails every frame, and no picture
-  comes.
+  comes (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **Below the floor.** An offer capped under 20 Mbit/s pins the controller at
-  its floor, and the encoder runs at the cap whatever is reported: an animating
-  lock screen came at about 7 Mbit/s under an 8 Mbit/s cap.
+  its floor, and the encoder runs at the cap whatever is reported: a video
+  under an 8 Mbit/s cap came at about 8 Mbit/s with a delay of 0 and of 300 ms
+  alike (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **Four strips can carry twice the target.** The encoder spaces a frame's
   strips 1/(4 × the stream's frame rate) apart in time, and charges bits by the
-  time they span. With `0x1c` bit 0 clear the stream's frame rate is 30, so the
-  four strips span 25 ms of a frame captured every 17 ms, and under a screen
-  that changes everywhere (a terminal flood) the stream ran at about twice its
-  target: 15 Mbit/s under an 8 Mbit/s cap, 30 under 15, and 90–99 against a
-  58.4 Mbit/s target. One tile held its target: 5.7–8.2 Mbit/s under 8, and
-  56–59 against 58.4. With bit 0 set, as zDesk sends it, the frame rate is
-  60, the strips span 12.5 ms, and four strips held their target under the same
-  flood: 7.8–8.2 Mbit/s under 8, and 51–55 against 58.4.
+  time they span. With `0x1c` bit 0 clear the stream's frame rate is 30, so on
+  a 60 Hz display the four strips span 25 ms of a frame captured every 17 ms,
+  and under a screen that changes everywhere (a text flood) the stream ran at
+  about twice its target under an 8 and a 15 Mbit/s cap, and against the top
+  tier. One tile held its target. With bit 0 set, as zDesk sends it, the frame
+  rate is 60 and the strips span 12.5 ms: four strips held the top tier, but
+  ran a fifth over an 8 Mbit/s cap with the encoder's quantizer at its coarsest
+  (virtual Mac, macOS 26.7.1, 2026-12-28). zDesk's 30 Hz display captures no
+  faster than the stream's frame rate.
 - **zDesk.** It offers Apple's entries unchanged and reports as Apple's viewer
   does: `RCTL` every 50 ms once a picture packet has arrived, the delay
   estimated as above from when the receiver reads each picture packet, loss 0
-  and a bandwidth estimate of 60000 kbit/s, and the count and the delay starting
-  again with each stream's SSRC. A receiver too busy to read its socket shows as
-  delay too, which lowers the rate as a slow link would. What the browser's
-  link does, the passed stream's queue answers, not the Mac's controller.
-- **Apple's viewer.** It offers up to 100 Mbit/s and four tiles, sends `RCTL`
-  every 50 ms, and acknowledges each decoded tile picture
-  ([Repeats of a still screen](#repeats-of-a-still-screen)). On a quiet link its target sat
-  at 58.4 Mbit/s with a round-trip time of about 1 ms. Its session was encrypted,
+  and a bandwidth estimate of 60000 kbit/s, which never binds, and the count and
+  the delay starting again with each stream's SSRC. A delay held up by a busy
+  receiver or a queue that keeps growing lowers the rate; a queue standing at a
+  full bottleneck does not, as above. What the browser's link does, the passed
+  stream's queue answers, not the Mac's controller.
+- **Apple's viewer.** It offers four tiles, sends `RCTL` every 50 ms, and
+  acknowledges each decoded tile picture
+  ([Repeats of a still screen](#repeats-of-a-still-screen)). Its video
+  configuration enables rate adaptation and its audio one does not. Its
+  bandwidth estimate is not fixed: viewing the virtual Mac over a LAN, it
+  reported about 30 Mbit/s as a session opened, which walked the target down,
+  and then 60,000 kbit/s, under which the target sat at the top tier (Apple's
+  viewer on the Mac mini, macOS 27.3.1, 2026-12-28). Its session was encrypted,
   so its reports were not read: the layout above comes from AVConference's code
   that builds and parses them, confirmed by a probe whose reports the Mac took as
   it takes the viewer's. This happens whenever High Performance runs; it is not
   selected by a quality control.
 
-These are the virtual Mac's measurements, with synthetic reports. With zDesk's
-own reports, over its host's network, the virtual Mac's link carried a terminal
-flood whole: none of 142,533 packets was lost, the round-trip time was 2–7 ms,
-and the target stayed at 58.4 Mbit/s while the stream ran at about 24 Mbit/s, as
-much as the flood needed, with bursts of 50–60 Mbit/s. A congested link, to the
-virtual Mac or a physical one, has not been observed.
+These are the virtual Mac's measurements, with synthetic reports except where
+the shaped link is named. A congested link to a physical Mac has not been
+observed.
 
 ### The sound
 
 - **Codec.** AAC-ELD (MPEG-4 object type 39), whatever the offer lists: an
-  offer with AAC-ELD removed was agreed and streamed AAC-ELD anyway. 48 kHz
-  stereo, one 480-sample access unit per RTP packet (10 ms), payload type 101,
-  about 320 kbit/s. The decoder is configured out of band with
-  AudioSpecificConfig `F8 E6 50 00`: object type 39, 48 kHz, stereo, 480-sample
-  frames, no SBR, no resilience tools.
+  offer with AAC-ELD removed, or with only AMR-NB and EVS left, was agreed and
+  streamed AAC-ELD anyway, and the answer lists the Mac's own codec entries,
+  not the offer's. 48 kHz stereo, one 480-sample access unit per RTP packet
+  (10 ms), payload type 101, at most 320 kbit/s. The decoder is configured out
+  of band with AudioSpecificConfig `F8 E6 50 00`: object type 39, 48 kHz,
+  stereo, 480-sample frames, no SBR, no resilience tools (virtual Mac, macOS
+  26.7.1, 2026-12-28).
 - **What the offer decides.**
   - **The payloads.** The codec list does not choose the payload; field 4 of the
     offer's audio stream does. That field is a bitmask of the RTP payload types
     the viewer takes, one bit each. `0x1000` is 101, and the Mac's screen-sharing
     sound prefers 101. Apple's viewer sends `0x5E7F` (24191), and so does zDesk.
+    Without the `0x1000` bit the Mac picks another payload and sends no sound,
+    though the offer is answered and the picture streams (virtual Mac, macOS
+    26.7.1, 2026-12-28).
   - **Not the rate.** The rate is the Mac's own: its screen-sharing sound
     configuration sets 320,000 bit/s whatever the offer says.
   - **A published description** reads field 4 as a bitrate the Mac picks a tier
@@ -2302,27 +2380,21 @@ virtual Mac or a physical one, has not been observed.
 - **Decoder.** The gateway does not decode AAC-ELD: it passes every unit as it
   came, in every session, and the browser decodes it (`src/aac_eld.rs` holds
   the configuration it is told).
-  Chrome 154's WebCodecs on macOS decoded all 3450 units of a capture, but only as
-  `mp4a.40.2` with the AudioSpecificConfig above as the description; it refused
-  `mp4a.40.39` as an unknown codec name. Safari 26.6 refuses `mp4a.40.39` too,
-  since it is not on WebKit's WebCodecs allow-list. Safari's `isConfigSupported`
-  says yes to Chrome's configuration, then fails every unit with
-  "InternalAudioDecoderCocoa decoding failed". Safari reads the configuration
-  through CoreAudio's `kAudioFormatProperty_FormatInfo`, which refuses a bare
-  AudioSpecificConfig. Refused, Safari builds an AAC-LC decoder with no
-  configuration, and the unified log shows that decoder rejecting each packet as
-  `'bada'`. Given the same AudioSpecificConfig inside an MPEG-4 ES_Descriptor
+  Chrome 159's WebCodecs, on macOS and on Windows, and Safari 27.0 on macOS
+  decoded all 3450 units of a capture as `mp4a.40.2` with the bare
+  AudioSpecificConfig above as the description. Both refuse `mp4a.40.39`, and
+  both fail the same AudioSpecificConfig inside an MPEG-4 ES_Descriptor
   (`03 18 00 01 00 04 13 40 15 00 18 00`, eight zero bytes, `05 04 F8 E6 50 00`),
-  `FormatInfo` reads `aace`, 48 kHz, stereo, 480 frames per packet, and Safari
-  decoded all 3450 units. Chrome 153 on Windows also decoded every unit given the
-  bare AudioSpecificConfig, and refused the ES_Descriptor as an unsupported
-  configuration, so the two browsers need different descriptions. Both browsers'
-  `isConfigSupported` say yes to both descriptions, the one each cannot decode
+  Chrome at configure and Safari at every unit. Every browser's
+  `isConfigSupported` says yes to both descriptions, the one it cannot decode
   included. Firefox 153 on Linux says yes to the bare AudioSpecificConfig and
   then produces no sound from it, without an error, and fails the ES_Descriptor
-  with an `EncodingError`: it plays a session without sound.
-  FFmpeg's native `aac` (libavcodec 62.28) decoded the capture cleanly at the
-  same levels as Chrome and Safari.
+  with an `EncodingError`: it plays a session without sound. FFmpeg's native
+  `aac` (libavcodec 63.24) decoded the capture cleanly at the same levels as
+  Chrome and Safari (2026-12-28). How an earlier Safari read the configuration
+  is [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced). The page
+  decodes one of the Mac's units in the bare form and then in the
+  ES_Descriptor, and keeps the first that produces sound.
 - **Onward.** Each unit goes to the session's audio bridge as it came, and from
   there on `/ws/audio` to a browser that has the socket open, behind an
   `audioFormat` naming `mp4a.40.39` and the AudioSpecificConfig. A muted
@@ -2332,14 +2404,14 @@ virtual Mac or a physical one, has not been observed.
   alive go out as SRTCP, as on the picture's leg. v0.0.249, which also decoded
   this sound, stripped the tag unread and sent plain RTCP.
 - **Display changes.** A change stops the sound with the picture, and the next
-  offer restarts both under new SSRCs on the same ports. The receiver carries
-  on across it.
-- **The virtual Mac's sound fails on its own.** On the Apple Virtualization guest,
-  a looping tone at a 2x display went distorted after about a minute and then
-  silent, and it did the same under Apple's own viewer. zDesk decoded it as it
-  came: 100 units a second, none concealed, the RMS falling while the peak held,
-  then exact digital silence. That guest is laggy whenever it plays sound, so
-  judge sound quality and performance on a physical Mac.
+  offer restarts both under new SSRCs on the same ports (virtual Mac, macOS
+  26.7.1, 2026-12-28). The receiver carries on across it.
+- **Judge sound on a physical Mac.** The virtual Mac is laggy whenever it plays
+  sound, so sound quality, performance and long sessions are judged on a
+  physical Mac. Whether its sound fails after a minute is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced): a tone at a 2x
+  display came clean for 105 s to a probe (virtual Mac, macOS 26.7.1,
+  2026-12-28).
 
 ### RFB while the stream runs
 
@@ -2348,9 +2420,10 @@ asked for, and pushes them unrequested inside the armed `AutoFrameBufferUpdate`
 region.
 From its opening `SetEncodings`, zDesk names the media stream first and polls
 and arms one pixel (below).
-That still brings every cursor shape and layout: 11 cursor shapes in 20 s of
-moving over a TextEdit window, with 123 bytes of zlib. A login once pushed a whole
-screen unasked, which is stepped over like every rectangle of such a session.
+That still brings every cursor shape and layout, and no pixels: moving over a
+TextEdit window brought each cursor shape in full once and then by its id, and
+not one pixel rectangle, through a login at the Mac too (virtual Mac, macOS
+26.7.1, 2026-12-28). A rectangle that does come is stepped over.
 
 The first `SetEncodings` lists the media stream first and is held for the whole
 session, as Apple's viewer lists it. Apple's viewer sends that same list again
@@ -2366,8 +2439,13 @@ sends no pixels to a viewer whose preferred codec is the media stream: cursor
 shapes, layouts and message 1 still come. That keeps the Mac's two framing
 threads apart. Its sender frames updates under a lock, and the thread that reads
 the viewer's messages frames the answer to an offer without it; a record from
-each at once fails the record layer's integrity check and ends the session, the
-answer carrying the trailer of the record before it. `SetEncodings` is acted on
+each at once fails the record layer's integrity check and ends the session,
+one of the two carrying the other's number. A probe that listed zlib ahead of
+the media stream and asked for the whole display just before an offer met it
+in 2 offers of 16, the update's record carrying the answer's number (virtual
+Mac, macOS 26.7.1, 2026-12-28). Listing the media stream first, the gateway's
+offers all went through, and the Mac logged a codec change once, at the first
+`SetEncodings`. `SetEncodings` is acted on
 under that lock, so an update being written is out before the first offer is
 read, and none follows it or any later offer, across display changes too.
 From that list on zDesk asks for and arms one pixel, so the Mac is left
@@ -2381,18 +2459,20 @@ Intel slice of the same daemon never prefers it. A record that fails its check
 is reported with its number, its size, and whether its trailer is a neighbouring
 record's, which is what a number drawn twice leaves.
 
-This also ends the input freeze behind a playing video. With the gateway capped at
-15% of a core, the Mac's receive queue of our input was empty in 64 of 68
-one-second samples and never above 3.5 KB. Over zlib under the same cap, input
-went unread for 5–19 s at a time
+With the stream carrying the picture, the Mac's receive queue of the gateway's
+input stayed all but empty and its send queue empty behind a playing video, the
+gateway held to 15% of a core (virtual Mac, macOS 26.7.1, 2026-12-28). Whether a
+viewer reading pixels has its input left unread is
+[not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced)
 ([Other messages](#other-messages)).
 
 ### Display changes
 
 Every display change stops both legs, so the sound drops out with the picture
 until the new stream starts. The Mac then re-sends message 1 on its own,
-with no stream behind it. The offer it allows starts a new stream on the same
-ports, under a new SSRC, with an IDR at the new size. zDesk offers once message
+with no stream behind it: nothing comes on either leg until the offer. The
+offer it allows starts a new stream on the same ports, under new SSRCs, with an
+IDR at the new size (virtual Mac, macOS 26.7.1, 2026-12-28). zDesk offers once message
 1 and the answering display layout have come, with no extra quiet interval.
 The resize's cover comes down at that layout, and `screenUnavailable` holds
 the page at "Screen not available", with input held back, until that IDR is
@@ -2405,39 +2485,36 @@ window and each logged-in user have a capture agent of their own. When the
 session on console changes, the Mac moves the connection to the agent of the
 new one, which has only the physical display. The display configuration the
 viewer sent is not replayed there. Measured on the virtual Mac, whose physical
-display is 1280×800, with sessions asking for 1600×1000 or 1440×900:
+display is 1280×800, with sessions asking for 1440×900, nine logins and nine
+logouts typed into the session (macOS 26.7.1, 2026-12-28):
 
-- **A login moves the session to the physical display, or closes it.** The
-  password was typed into a session at the login window, which logged in. In 10
-  of 14 runs the viewer was then sent `MiscStatus` 17 and, 2 s later, a layout
-  of the physical display: its own id, its size, and the header flags `0x4`,
-  bit 0 clear, where they had been `0x15`. The stream had stopped. No message 1
-  came then or for the rest of the session, but an offer was answered and
-  streamed the physical display on the ports named at the start. In the other 4,
-  half a second after the login, the login window's agent closed the viewers it
-  served as it went, and the daemon exited. zDesk sessions were closed 3 times
-  in 4, and a probe 1 time in 10. The probe was closed once and switched twice
-  when it sent zDesk's opening messages and asked for zDesk's stream, so
-  nothing a viewer sends was found to decide it.
+- **A login moves the session to the physical display.** The password was typed
+  into a session at the login window, which logged in. In every run the viewer
+  was then sent `MiscStatus` 17 and, 2 s later, a layout of the physical
+  display, twice, a millisecond apart: its own id, its size, and the header
+  flags `0x4`, bit 0 clear, where they had been `0x15`. The stream had stopped.
+  No message 1 came while the session was on the physical display, but an offer
+  was answered and streamed the physical display on the ports named at the
+  start. The daemon also has a path that closes the login window's viewers as
+  its agent goes, which can race the move; no run took it.
 - **A new `SetDisplayConfiguration` brings a virtual display back.** It came
-  11 s later, under a new id and with the flags `0x5`, and again with no message
-  1; an offer brought its stream.
-- **A logout ends the session.** No run of 15 kept a virtual display or a
-  picture. In 11, the session's agent closed the viewers it served, and the
-  daemon closed the connection within a second, exiting in 10 of them. In the
-  other 4, the Mac moved the connection to another agent of the session being
-  ended, which exited within 4 s. One of those logged the physical display
-  first. In another, the viewer was sent `MiscStatus` 17 and then nothing, and
-  the next `SetDisplayConfiguration` closed the connection.
+  about 1.5 s later, under a new id and with the flags `0x5`, and with a message
+  1 behind its layout; an offer brought its stream.
+- **A logout ends the session.** No run kept a virtual display or a picture. In
+  every one the session's agent closed the viewers it served as it went, and the
+  connection closed about a second after the logout was confirmed, with no
+  `MiscStatus` 17 and no move to another agent. The daemon then ends through a
+  race of its own, after the connection is closed, which no viewer sees.
 - **Unlocking a locked session and waking the Mac change no user session,** so,
   as read from the daemon, they move nothing. Neither was run.
-- **No message 1 comes after a login,** as read from the daemon: the login
-  leaves the stream neither started nor waiting to start, and a display change
-  sends message 1 only for a started stream.
+- **No message 1 comes after a login** until the session asks for a display:
+  the login leaves the stream neither started nor waiting to start, and the
+  physical display brings none. The virtual display a new configuration brings
+  back does.
 - **Apple's viewer asks again.** Read from its code, `MiscStatus` 17 makes a
   High Performance session send its `SetDisplayConfiguration` again, at its
   window's current size. A change of the flags' bit 0 changes only its window's
-  controls. It offers only on message 1, which does not come.
+  controls. It offers on message 1.
 
 A published description saw the same switch on a 5K Mac, after "a login or
 unlock at the Mac, the Mac waking".
@@ -2445,7 +2522,7 @@ unlock at the Mac, the Mac waking".
 - **A headless Mac's own display carries bit 0.** The agent sets the bit when
   the session is off console or on the virtual frame buffer, which a Mac with no
   screen attached runs on in place of a physical display. Through a login at a
-  headless Mac mini, reached after FileVault was unlocked over SSH, the layout
+  headless Mac mini, reached after FileVault was unlocked over SSH (2026-12-12), the layout
   after `MiscStatus` 17 was the 1920×1080 frame buffer with the flags `0x5`,
   where the login window's virtual display had had `0x15`. zDesk, reading the
   bit, took it for the session's virtual display. It waited for a message 1 to
@@ -2459,12 +2536,14 @@ zDesk asks again as Apple's viewer does, on the status: the first layout after
 `MiscStatus` 17 is not its desktop, nor is one with bit 0 clear after one with
 it set, and neither is applied. The page is told the screen is
 not available, and zDesk asks for its display again at the size it had. The
-virtual display that comes back is a display change like any other, and is
-offered the stream on the ports named at the start, with no message 1. Without
-one within 30 s the session ends. Run through a logout and a login on the
-virtual Mac, the session was moved to the 1280×800 display 2 s after
-`MiscStatus` 17, had a new 1440×900 virtual display 3 s later, and streamed it
-a second after that.
+virtual display that comes back is a display change like any other, and without
+one within 30 s the session ends. It is offered the stream on the ports named
+at the start without waiting for a message 1, and the message 1 that comes
+with it is offered for again, after the first offer's answer.
+Run through a logout and a login on the virtual Mac, the session was moved to
+the 1280×800 display 2 s after `MiscStatus` 17, had a new 1440×900 virtual
+display about 1.5 s after the page was told, and streamed it about 1.5 s after
+that, both offers answered (macOS 26.7.1, 2026-12-28).
 
 ### Reaching the gateway
 
@@ -2475,9 +2554,9 @@ ports every second, which opens a port-preserving NAT's mapping. Every Mac uses 
 same port numbers, so zDesk binds them with address reuse, and port reuse on
 Unix, and connects
 each socket to its Mac. Several gateways on one host can then share the numbers,
-unless one of them bound without reuse, as v0.0.249 did. Nothing arriving within
-5 s of message 1 is logged, and the session ends when the offer's first picture
-is 10 s overdue.
+unless one of them bound without reuse, as v0.0.249 did (virtual Mac, macOS
+26.7.1, 2026-12-28). Nothing arriving within 5 s of message 1 is logged, and
+the session ends when the offer's first picture is 10 s overdue.
 
 ## Still unknown
 
