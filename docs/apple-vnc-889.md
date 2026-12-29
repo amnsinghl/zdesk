@@ -2504,12 +2504,12 @@ logouts typed into the session (macOS 26.7.1, 2026-12-28):
 - **A new `SetDisplayConfiguration` brings a virtual display back.** It came
   about 1.5 s later, under a new id and with the flags `0x5`, and with a message
   1 behind its layout; an offer brought its stream.
-- **The Mac can reset its stream state as it moves the session.** In 2 of 10
-  logins through a gateway session, the Mac reset its record of the viewer's
-  stream after the move, and the virtual display came back with no message 1
-  behind it. Where zDesk waited for one, none came, and the session ended at the
-  stream's 10 s deadline for its ports; where an earlier zDesk offered without
-  one, the offer was answered and a message 1 followed it (virtual Mac, macOS
+- **The Mac can reset its stream state as it moves the session.** In 2 of 16
+  logins, 10 through a gateway session and 6 with a probe holding the session,
+  the Mac reset its record of the viewer's stream after the move, and the
+  virtual display came back with no message 1 behind it. A session waiting for
+  one got none and ended at the stream's 10 s deadline for its ports; an offer
+  made without one was answered, and a message 1 followed it (virtual Mac, macOS
   26.7.1, 2026-12-28).
 - **A logout ends the session.** No run kept a virtual display or a picture. In
   every one the session's agent closed the viewers it served as it went, and the
@@ -2533,15 +2533,15 @@ unlock at the Mac, the Mac waking".
 - **A headless Mac's own display carries bit 0.** The agent sets the bit when
   the session is off console or on the virtual frame buffer, which a Mac with no
   screen attached runs on in place of a physical display. Through a login at a
-  headless Mac mini, reached after FileVault was unlocked over SSH (2026-12-12), the layout
+  headless Mac mini, reached after FileVault was unlocked over SSH, the layout
   after `MiscStatus` 17 was the 1920×1080 frame buffer with the flags `0x5`,
-  where the login window's virtual display had had `0x15`. zDesk, reading the
-  bit, took it for the session's virtual display. It waited for a message 1 to
-  offer the stream, none came, and the session ended 10 s later.
-- **The frame buffer's layout can come twice.** Asked again on the status, the
-  same Mac sent the frame buffer's layout once more at once, which zDesk took
-  for its virtual display back and offered, and then, 2 s later, the virtual
-  display it had asked for, at that size, which it offered and streamed.
+  where the login window's virtual display had had `0x15`, and no message 1
+  followed it (Mac mini, 2026-12-12). So bit 0 does not tell a headless Mac's own
+  display from a virtual one; `MiscStatus` 17 does.
+- **The frame buffer's layout can come twice.** Asked for the virtual display
+  again on the status, the same Mac sent the frame buffer's layout once more at
+  once, and then, 2 s later, the virtual display asked for, at that size, which
+  an offer streamed (Mac mini, 2026-12-20).
 
 zDesk asks again as Apple's viewer does. In a High Performance session,
 `MiscStatus` 17 sends its `SetDisplayConfiguration` again at once, at the size
