@@ -59,9 +59,9 @@
 //!
 //! Its bitrate entries are Apple's, and so is what bounds them: the Mac's rate
 //! controller walks the picture's target between 20 and 60 Mbit/s by the reports this
-//! side sends ([`RateFeedback`]), every 50 ms as Apple's viewer does. Of what they
-//! carry, only the one-way delay moves it here: a delay that holds or grows lowers
-//! it, and one that slowly falls does not.
+//! side sends ([`RateFeedback`]), every 50 ms and made as Apple's viewer makes
+//! them. Each of what they carry lowers it: a one-way delay that holds or grows, a
+//! run of packets lost, and a bandwidth estimate below the next step up.
 //!
 //! The stream itself is HEVC Range Extensions, 4:4:4, full-range BT.709, RTP payload
 //! type 100 packed as RFC 7798: single NAL units, aggregation packets and
@@ -1029,52 +1029,91 @@ pub fn rtcp_pli(ssrc: u32, media_ssrc: u32) -> [u8; 12] {
 /// The picture leg's RTP clock, in ticks a second.
 const VIDEO_CLOCK: f64 = 24_000.0;
 
-/// The bandwidth estimate a rate report carries, in kbit/s. The Mac's controller
-/// takes the estimate as a ceiling on its target, down to its 20,771 kbit/s floor,
-/// and its highest target is 58,448 kbit/s, so this one never binds. This side
-/// makes no estimate of its own.
-const REPORTED_BANDWIDTH: u16 = 60_000;
-
 /// What the Mac's rate controller hears from this side: the `RCTL` report Apple's
-/// viewer sends every 50 ms on the picture's leg, built from the picture packets
-/// that arrived here and nothing downstream of them. See `docs/apple-vnc-889.md`,
-/// "Rate control", for the layout and what the Mac does with it.
+/// viewer sends every 50 ms on the picture's leg, built as Apple's viewer builds
+/// it from the picture packets that arrived here and nothing downstream of them:
+/// the newest picture's first packet to echo, the one-way delay, the longest run
+/// of packets lost and a bandwidth estimate. See `docs/apple-vnc-889.md`, "Rate
+/// control", for the layout and what the Mac does with it.
 pub struct RateFeedback {
-    /// Where the report's clock counts from.
+    /// Where the report's clock, and the arrivals the delay is taken from, count
+    /// from.
     epoch: std::time::Instant,
+    /// The codec the stream comes in, which says which packets open a probe.
+    codec: Codec,
     /// The Mac's SSRC for the stream the rest describes. Each offer starts a stream
     /// with a new one, and the report starts again with it.
     ssrc: u32,
-    /// The last picture packet's RTP timestamp, and when it arrived.
-    last: Option<(u32, std::time::Instant)>,
-    /// Picture packets of this stream received, which the report carries mod 4096.
+    /// The newest picture's first packet: its RTP timestamp, when it arrived, and
+    /// the picture packets of the stream received before it, which the report
+    /// carries mod 4096.
+    newest: Option<(u32, std::time::Instant, u32)>,
+    /// Picture packets of this stream received.
     received: u32,
+    /// A picture of this stream has been assembled, which reports wait for, as
+    /// Apple's viewer's do.
+    assembled: bool,
     delay: OneWayDelay,
+    bandwidth: BandwidthEstimate,
+    loss: BurstLoss,
 }
 
 impl RateFeedback {
-    pub fn new(epoch: std::time::Instant) -> Self {
+    pub fn new(epoch: std::time::Instant, codec: Codec) -> Self {
         Self {
             epoch,
+            codec,
             ssrc: 0,
-            last: None,
+            newest: None,
             received: 0,
+            assembled: false,
             delay: OneWayDelay::default(),
+            bandwidth: BandwidthEstimate::default(),
+            loss: BurstLoss::default(),
         }
     }
 
-    /// An authentic picture packet from `ssrc`, stamped `timestamp`, that arrived at
-    /// `at`.
-    pub fn received(&mut self, ssrc: u32, timestamp: u32, at: std::time::Instant) {
-        if ssrc != self.ssrc {
+    /// An authentic picture packet of the stream named `stream`, decrypted, that
+    /// the socket read at `at`: its `header`, and `payload`.
+    pub fn received(
+        &mut self,
+        stream: u32,
+        header: &RtpHeader,
+        payload: &[u8],
+        at: std::time::Instant,
+    ) {
+        if stream != self.ssrc {
             *self = Self {
-                ssrc,
-                ..Self::new(self.epoch)
+                ssrc: stream,
+                ..Self::new(self.epoch, self.codec)
             };
         }
-        self.last = Some((timestamp, at));
+        self.loss.packet(header.ssrc, header.sequence);
+        // A timestamp later than the newest in RTP's serial order.
+        let newer = self
+            .newest
+            .is_none_or(|(newest, ..)| newest.wrapping_sub(header.timestamp) > 0x7fff_fffe);
+        if newer {
+            self.newest = Some((header.timestamp, at, self.received));
+            // Apple's viewer reads the arrival in whole milliseconds.
+            let arrival = at.saturating_duration_since(self.epoch).as_millis() as u32;
+            self.delay.sample(header.timestamp, arrival);
+        }
+        // The packet's size as received, without its authentication tag.
+        let size = header.payload.1;
+        self.bandwidth.packet(
+            opens_probe(self.codec, payload),
+            header.timestamp,
+            header.marker,
+            size,
+            at,
+        );
         self.received = self.received.wrapping_add(1);
-        self.delay.sample(timestamp, at);
+    }
+
+    /// A picture of the stream the last packet belonged to has been assembled.
+    pub fn assembled(&mut self) {
+        self.assembled = true;
     }
 
     /// The one-way delay the next report carries, in seconds.
@@ -1082,14 +1121,24 @@ impl RateFeedback {
         self.delay.owrd
     }
 
-    /// The report from `ssrc` at `now`, once a picture packet has arrived to echo.
-    /// The Mac takes it only alone in its datagram.
-    pub fn report(&self, ssrc: u32, now: std::time::Instant) -> Option<[u8; 32]> {
-        let (timestamp, at) = self.last?;
+    /// The bandwidth estimate the next report carries, in kbit/s.
+    pub fn bandwidth(&self) -> u16 {
+        self.bandwidth.kbps()
+    }
+
+    /// The report from `ssrc` at `now`, once a picture of the stream has been
+    /// assembled, which starts the next report's loss afresh. The Mac takes it
+    /// only alone in its datagram.
+    pub fn report(&mut self, ssrc: u32, now: std::time::Instant) -> Option<[u8; 32]> {
+        if !self.assembled {
+            return None;
+        }
+        let (timestamp, at, count) = self.newest?;
         let millis = |d: std::time::Duration| d.as_millis().min(0xffff) as u16;
         let clock =
             (now.saturating_duration_since(self.epoch).as_secs_f64() * 1024.0) as u64 as u16;
         let delay = (self.delay.owrd * 8192.0).min(f64::from(u16::MAX)) as u16;
+        let loss = (self.loss.take() << 12) | (count & 0xfff) as u16;
         let mut report = [0u8; 32];
         report[..4].copy_from_slice(&[0x80, 204, 0, 7]);
         report[4..8].copy_from_slice(&ssrc.to_be_bytes());
@@ -1099,50 +1148,302 @@ impl RateFeedback {
         report[22..24].copy_from_slice(&millis(now.saturating_duration_since(at)).to_be_bytes());
         report[24..26].copy_from_slice(&clock.to_be_bytes());
         report[26..28].copy_from_slice(&delay.to_be_bytes());
-        report[28..30].copy_from_slice(&((self.received & 0xfff) as u16).to_be_bytes());
-        report[30..32].copy_from_slice(&REPORTED_BANDWIDTH.to_be_bytes());
+        report[28..30].copy_from_slice(&loss.to_be_bytes());
+        report[30..32].copy_from_slice(&self.bandwidth.kbps().to_be_bytes());
         Some(report)
     }
 }
 
-/// The one-way relative delay, as Apple's receiver estimates it. Each picture's
-/// first packet gives a lag: its arrival less its RTP timestamp, both counted from
-/// the stream's first picture. A short average follows the lag, a long one settles
-/// on its floor, and the delay is how far the short one stands above it — a queue
-/// building between the Mac and here, with no clock shared between the two.
+/// Apple's probe packet opens a payload with these bytes.
+const PROBE_PACKET: [u8; 4] = [0xa3, 0xc0, 0xe6, 0x92];
+
+/// Whether a picture packet opens or carries on the bandwidth estimate's probe,
+/// as Apple's viewer reads it: a fragment of a NAL unit, a sequence parameter set
+/// or Apple's probe packet.
+fn opens_probe(codec: Codec, payload: &[u8]) -> bool {
+    if payload.starts_with(&PROBE_PACKET) {
+        return true;
+    }
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    match codec {
+        Codec::Hevc => matches!(nal_type(first), NAL_FU | NAL_SPS),
+        Codec::H264 => matches!(h264_nal_type(first), H264_FU_A | H264_FU_B | H264_SPS),
+    }
+}
+
+/// The longest run of picture packets lost since the last report, as Apple's
+/// viewer counts it: a gap in a stream's sequence numbers, as far as the packet
+/// that ends it. A packet arriving late does not take a loss back. Each strip's
+/// SSRC numbers its packets on its own.
+#[derive(Default)]
+struct BurstLoss {
+    /// Each SSRC's highest sequence number.
+    highest: Vec<(u32, u16)>,
+    longest: u16,
+}
+
+impl BurstLoss {
+    fn packet(&mut self, ssrc: u32, sequence: u16) {
+        let Some((_, highest)) = self.highest.iter_mut().find(|(s, _)| *s == ssrc) else {
+            if self.highest.len() == STRIPS {
+                self.highest.remove(0);
+            }
+            return self.highest.push((ssrc, sequence));
+        };
+        let ahead = sequence.wrapping_sub(*highest);
+        if (1..0x7fff).contains(&ahead) {
+            *highest = sequence;
+            self.longest = self.longest.max(ahead - 1);
+        }
+    }
+
+    /// The report's four bits of it, which starts the count again.
+    fn take(&mut self) -> u16 {
+        std::mem::take(&mut self.longest).min(15)
+    }
+}
+
+/// The bandwidth estimate, as Apple's viewer makes it. At most every
+/// [`PROBE_SPACING`], the packets of one picture from one that opens a probe
+/// ([`opens_probe`]) are timed as a train; the bytes after the first over the
+/// time from the first to the last are a sample of the link's rate. A sample
+/// near the estimate moves it a tenth of the way; three in a row well above it,
+/// or well below, replace it with their mean.
+#[derive(Default)]
+struct BandwidthEstimate {
+    /// When the last probe, or the packets after one, ended: the next waits
+    /// [`PROBE_SPACING`] from there.
+    mark: Option<std::time::Instant>,
+    /// The timestamp of the picture a probe is under way in.
+    probe: Option<u32>,
+    train: Option<Train>,
+    /// Trains in a row shorter than [`SHORT_TRAIN`].
+    short: u32,
+    /// The estimate in bit/s, 0 before the first sample.
+    estimate: f64,
+    /// Samples in a row above the estimate (positive) or below it (negative),
+    /// and their sum.
+    streak: i32,
+    sum: f64,
+    /// Whether the last sample moved the estimate a tenth of the way, which the
+    /// report says by its lowest bit.
+    eased: bool,
+}
+
+/// One picture's packets as a probe times them.
+struct Train {
+    timestamp: u32,
+    first: std::time::Instant,
+    last: std::time::Instant,
+    /// The bytes after the first packet, and how many packets carried them.
+    bytes: usize,
+    packets: u32,
+}
+
+/// The least time from the end of one probe to the next.
+const PROBE_SPACING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A train must carry more than this many bytes after its first packet to be a
+/// sample.
+const TRAIN_BYTES: usize = 250;
+
+/// A train shorter than this is a sample only from the third in a row.
+const SHORT_TRAIN: std::time::Duration = std::time::Duration::from_millis(8);
+const SHORT_TRAINS: u32 = 3;
+
+/// The highest sample taken, in bit/s, and the least first estimate.
+const MOST_BANDWIDTH: f64 = 60_000_000.0;
+const LEAST_BANDWIDTH: f64 = 100_000.0;
+
+/// How far from the estimate, in bit/s, a sample may be and still only move it
+/// a tenth of the way, unless it is under half the estimate or over half as much
+/// again.
+const NEAR_BANDWIDTH: f64 = 200_000.0;
+
+impl BandwidthEstimate {
+    fn packet(
+        &mut self,
+        opens: bool,
+        timestamp: u32,
+        marker: bool,
+        size: usize,
+        at: std::time::Instant,
+    ) {
+        if self
+            .mark
+            .is_some_and(|mark| at.saturating_duration_since(mark) < PROBE_SPACING)
+        {
+            return;
+        }
+        // A picture that opens a probe while another's is still open, its marker
+        // lost, closes that train and starts its own without the wait, as in
+        // Apple's viewer.
+        let in_probe = if opens {
+            self.probe = Some(timestamp);
+            true
+        } else if self.probe == Some(timestamp) {
+            true
+        } else if self.probe.take().is_some() {
+            false
+        } else {
+            return;
+        };
+        self.feed(in_probe, timestamp, size, at);
+        if marker || self.probe.is_none() {
+            self.mark = Some(at);
+        }
+    }
+
+    /// A packet of a probe (`in_probe`), or the first after one, which closes its
+    /// train.
+    fn feed(&mut self, in_probe: bool, timestamp: u32, size: usize, at: std::time::Instant) {
+        if in_probe
+            && let Some(train) = self.train.as_mut()
+            && train.timestamp == timestamp
+        {
+            train.bytes += size;
+            train.packets += 1;
+            train.last = train.last.max(at);
+            return;
+        }
+        let closed = self.train.take();
+        if in_probe {
+            self.train = Some(Train {
+                timestamp,
+                first: at,
+                last: at,
+                bytes: 0,
+                packets: 0,
+            });
+        }
+        let Some(train) = closed.filter(|t| t.bytes > TRAIN_BYTES && t.packets >= 1) else {
+            return;
+        };
+        let span = train.last.saturating_duration_since(train.first);
+        let sample = train.bytes as f64 * 8.0 / span.as_secs_f64();
+        // The first train is taken whatever its length, as Apple's viewer takes it.
+        if self.estimate == 0.0 {
+            return self.update(sample);
+        }
+        if span < SHORT_TRAIN {
+            self.short += 1;
+            self.update(if self.short >= SHORT_TRAINS {
+                sample
+            } else {
+                0.0
+            });
+        } else {
+            self.short = 0;
+            self.update(sample);
+        }
+    }
+
+    fn update(&mut self, sample: f64) {
+        self.eased = false;
+        if sample <= 0.0 {
+            return;
+        }
+        let sample = sample.min(MOST_BANDWIDTH);
+        let estimate = self.estimate;
+        if estimate == 0.0 {
+            self.estimate = sample.max(LEAST_BANDWIDTH);
+            return;
+        }
+        let below =
+            sample < estimate && (sample <= 0.5 * estimate || estimate - sample > NEAR_BANDWIDTH);
+        let above =
+            sample > estimate && (sample >= 1.5 * estimate || sample - estimate > NEAR_BANDWIDTH);
+        if !below && !above {
+            self.estimate = 0.9 * estimate + 0.1 * sample;
+            self.eased = true;
+            (self.streak, self.sum) = (0, 0.0);
+            return;
+        }
+        let step = if above { 1 } else { -1 };
+        if self.streak.signum() != step {
+            (self.streak, self.sum) = (0, 0.0);
+        }
+        self.streak += step;
+        self.sum += sample;
+        if self.streak.unsigned_abs() >= 3 {
+            self.estimate = self.sum / f64::from(self.streak.unsigned_abs());
+            (self.streak, self.sum) = (0, 0.0);
+        }
+    }
+
+    /// The estimate as the report carries it: kbit/s in steps of 8, one more
+    /// when the last sample moved it a tenth of the way, and 0 before any.
+    fn kbps(&self) -> u16 {
+        if self.estimate == 0.0 {
+            return 0;
+        }
+        ((self.estimate as u32 / 1000) & !7) as u16 + u16::from(self.eased)
+    }
+}
+
+/// The one-way relative delay, as Apple's receiver estimates it. Each newer
+/// picture's first packet gives a lag: its arrival, in whole milliseconds, less
+/// its RTP timestamp, both counted from the stream's first picture. A short
+/// average follows the lag, a long one settles on its floor, and the delay is how
+/// far the short one stands above it — a queue building between the Mac and
+/// here, with no clock shared between the two.
 #[derive(Default)]
 struct OneWayDelay {
-    /// The first picture's timestamp and arrival, which lags count from.
-    first: Option<(u32, std::time::Instant)>,
-    /// The latest picture's timestamp, and ticks since the first.
+    /// The picture lags count from: its timestamp, and its arrival in
+    /// milliseconds.
+    first: Option<(u32, u32)>,
+    /// The newest picture's timestamp, and ticks since the first.
     previous: u32,
     ticks: u64,
+    /// The spacing of the pictures' timestamps, and of their arrivals.
+    sent: Spacing,
+    arrived: Spacing,
+    /// Lags in a row discarded as spurious with no gap in either spacing.
+    spurious: u32,
     short: f64,
     long: f64,
     owrd: f64,
 }
 
 /// A lag this far, in seconds, from either average is a clock that jumped rather
-/// than a queue, and the estimate starts again from it.
+/// than a queue, and is discarded.
 const SPURIOUS_LAG: f64 = 30.0;
 
+/// More than this many spurious lags in a row start the estimate again.
+const SPURIOUS_LAGS: u32 = 30;
+
 impl OneWayDelay {
-    fn sample(&mut self, timestamp: u32, at: std::time::Instant) {
+    /// The first packet of a picture newer than the last, stamped `timestamp`,
+    /// that arrived `arrival` milliseconds in.
+    fn sample(&mut self, timestamp: u32, arrival: u32) {
         let Some((_, since)) = self.first else {
-            return self.restart(timestamp, at);
+            return self.restart(timestamp, arrival);
         };
-        // A later packet of the same picture, or one out of order.
-        let step = timestamp.wrapping_sub(self.previous) as i32;
-        if step <= 0 {
+        self.ticks += u64::from(timestamp.wrapping_sub(self.previous));
+        self.previous = timestamp;
+        self.sent.next(timestamp);
+        self.arrived.next(arrival);
+        let lag = f64::from(arrival.wrapping_sub(since)) / 1000.0 - self.ticks as f64 / VIDEO_CLOCK;
+        // An average of exactly 0 stands for none yet, as in Apple's viewer, so a
+        // lag of 0 seeds them again from the next.
+        if self.short == 0.0 || self.long == 0.0 {
+            (self.short, self.long) = (lag, lag);
+        }
+        if lag - self.short > SPURIOUS_LAG || self.long - lag > SPURIOUS_LAG {
+            if self.sent.gap || self.arrived.gap {
+                self.spurious = 0;
+            } else {
+                self.spurious += 1;
+                if self.spurious > SPURIOUS_LAGS {
+                    // The next picture's lag is the first.
+                    *self = Self::default();
+                }
+            }
             return;
         }
-        self.previous = timestamp;
-        self.ticks += step as u64;
-        let lag =
-            at.saturating_duration_since(since).as_secs_f64() - self.ticks as f64 / VIDEO_CLOCK;
-        if lag - self.short > SPURIOUS_LAG || self.long - lag > SPURIOUS_LAG {
-            return self.restart(timestamp, at);
-        }
+        self.spurious = 0;
         self.long = 0.9999 * self.long + 0.0001 * lag;
         self.short = 0.9 * self.short + 0.1 * lag;
         self.owrd = self.short - self.long;
@@ -1152,11 +1453,55 @@ impl OneWayDelay {
         }
     }
 
-    fn restart(&mut self, timestamp: u32, at: std::time::Instant) {
+    fn restart(&mut self, timestamp: u32, arrival: u32) {
         *self = Self {
-            first: Some((timestamp, at)),
+            first: Some((timestamp, arrival)),
             previous: timestamp,
+            sent: Spacing::from(timestamp),
+            arrived: Spacing::from(arrival),
             ..Self::default()
+        };
+    }
+}
+
+/// The spacing of a run of times, as Apple's receiver follows it to tell a gap
+/// in the pictures: an interval more than ten times the average one. The
+/// interval after a gap is measured, as after the first time, from the time
+/// before it. Apple's receiver also starts the estimate again at an interval
+/// under 1.2 times the average right after a gap, which times that only move
+/// forward never give.
+#[derive(Default)]
+struct Spacing {
+    previous: Option<u32>,
+    average: f64,
+    /// Whether the last interval was a gap.
+    gap: bool,
+}
+
+impl Spacing {
+    fn from(at: u32) -> Self {
+        Self {
+            previous: Some(at),
+            ..Self::default()
+        }
+    }
+
+    fn next(&mut self, at: u32) {
+        let Some(previous) = self.previous else {
+            self.previous = Some(at);
+            return;
+        };
+        let interval = at.wrapping_sub(previous);
+        if self.average > 0.0 {
+            self.gap = interval > (self.average * 10.0) as u32;
+            if !self.gap {
+                self.previous = Some(at);
+            }
+        }
+        self.average = if self.average == 0.0 {
+            f64::from(interval)
+        } else {
+            0.9 * self.average + 0.1 * f64::from(interval)
         };
     }
 }
@@ -1180,6 +1525,10 @@ const NAL_FU: u8 = 49;
 const H264_STAP_A: u8 = 24;
 const H264_FU_A: u8 = 28;
 const H264_DESCRIPTION: u8 = 18;
+
+/// RFC 6184's fragmentation unit with a decoding order number, which only a
+/// probe of the bandwidth estimate looks for ([`opens_probe`]).
+const H264_FU_B: u8 = 29;
 
 /// H.264's NAL unit types for an IDR picture's slice and the two parameter sets.
 const H264_IDR: u8 = 5;
@@ -3610,7 +3959,12 @@ impl VideoLeg {
             self.assembly = Assembly::new(self.codec, strips);
         }
         let stream = self.assembly.stream(header.ssrc);
-        self.feedback.received(stream, header.timestamp, arrived);
+        self.feedback.received(
+            stream,
+            &header,
+            &data[header.payload.0..header.payload.1],
+            arrived,
+        );
         self.packets += 1;
         if self.packets == 1 {
             log::info!(
@@ -3629,6 +3983,10 @@ impl VideoLeg {
         // more. It starts over at the IDR [`MediaStream::show`] has asked for by
         // the time it is back in view, whose first packet may be the next one.
         if !self.shared.shown.load(std::sync::atomic::Ordering::Relaxed) {
+            // Nothing is assembled, and a picture's last packet stands for it.
+            if header.marker {
+                self.feedback.assembled();
+            }
             self.assembly.skip(&header);
             self.keyframe_request.settle();
             return Ok(Took::Nothing);
@@ -3642,6 +4000,7 @@ impl VideoLeg {
             }
             Depacketized::Lost => Ok(Took::Wants(Ask::Keyframe)),
             Depacketized::Unit(unit) => {
+                self.feedback.assembled();
                 // Only a stream that has had a picture it can go on from yields
                 // one, and one in strips can go on once it has the whole keyframe.
                 if self.assembly.whole() {
@@ -3899,7 +4258,7 @@ impl Receiver {
                         media.offers.receive.codec(),
                         shared.strips.load(std::sync::atomic::Ordering::Relaxed),
                     ),
-                    feedback: RateFeedback::new(epoch),
+                    feedback: RateFeedback::new(epoch, media.offers.receive.codec()),
                     keyframe_request: KeyframeRequest::default(),
                     size: None,
                     unacknowledged: None,
@@ -3954,12 +4313,14 @@ impl Receiver {
                             log::debug!(
                                 "vnc: {:.1} pictures a second of the Mac's {} over the last {RATE_REPORT}s, \
                                  {} dropped behind the browser's link so far, {} refreshes or \
-                                 keyframes asked for, {:.1} ms of one-way delay reported",
+                                 keyframes asked for, {:.1} ms of one-way delay and {} kbit/s of \
+                                 bandwidth reported",
                                 leg.pictures as f64 / f64::from(RATE_REPORT),
                                 leg.name(alone),
                                 leg.behind,
                                 leg.asks,
-                                leg.feedback.delay() * 1000.0
+                                leg.feedback.delay() * 1000.0,
+                                leg.feedback.bandwidth()
                             );
                             leg.pictures = 0;
                         }
@@ -4651,26 +5012,296 @@ mod tests {
         );
     }
 
-    /// Byte for byte a report the Mac took from the rate-control probe, 5.9 s into
-    /// its stream with 2970 picture packets in: the echo of a timestamp >> 8, no
-    /// hold since it, the clock, no delay, the count and the bandwidth.
+    /// A picture packet of stream 9 for [`RateFeedback`]: `size` bytes as
+    /// received, whose payload opens with `payload`.
+    fn rate_packet(
+        feedback: &mut RateFeedback,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        size: usize,
+        at: std::time::Instant,
+    ) {
+        let header = RtpHeader {
+            payload: (12, size),
+            ..header(sequence, timestamp, marker)
+        };
+        feedback.received(9, &header, payload, at);
+    }
+
+    /// The report's layout, byte for byte as the Mac took it from the
+    /// rate-control probe: the echo of the newest picture's timestamp >> 8, the
+    /// hold since its first packet arrived, the clock, no delay, the packets
+    /// received before that first one, and no bandwidth estimate before a probe
+    /// has given one.
     #[test]
-    fn a_rate_report_is_one_the_mac_took() {
+    fn a_rate_report_echoes_the_newest_pictures_first_packet() {
         let epoch = std::time::Instant::now();
         let at = epoch + std::time::Duration::from_nanos(5_908_203_200);
-        let mut feedback = RateFeedback::new(epoch);
+        let ms = |n: u64| at + std::time::Duration::from_millis(n);
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
         assert_eq!(
             feedback.report(0x0d96_7839, at),
             None,
             "nothing to echo yet"
         );
-        for _ in 0..2970 {
-            feedback.received(0x1234_5678, 0x8042, at);
+        rate_packet(&mut feedback, 0, 0x8042, false, TRAIL, 1200, at);
+        for n in 1..2970 {
+            rate_packet(&mut feedback, n, 0x8042, false, TRAIL, 1200, ms(1));
         }
         assert_eq!(
-            feedback.report(0x0d96_7839, at).unwrap()[..],
-            unhex("80cc00070d9678395243544c85000004008000000000000017a200000b9aea60")[..]
+            feedback.report(0x0d96_7839, at),
+            None,
+            "nothing before a picture is assembled"
         );
+        feedback.assembled();
+        assert_eq!(
+            feedback.report(0x0d96_7839, at).unwrap()[..],
+            unhex("80cc00070d9678395243544c85000004008000000000000017a2000000000000")[..]
+        );
+        let report = feedback.report(0x0d96_7839, ms(10)).unwrap();
+        assert_eq!(&report[22..24], &[0, 10], "held since the first packet");
+
+        // The next picture's first packet is the one echoed, with the count of
+        // the packets before it.
+        rate_packet(
+            &mut feedback,
+            2970,
+            0x8042 + 800,
+            false,
+            TRAIL,
+            1200,
+            ms(20),
+        );
+        rate_packet(&mut feedback, 2971, 0x8042 + 800, true, TRAIL, 1200, ms(25));
+        let report = feedback.report(0x0d96_7839, ms(30)).unwrap();
+        assert_eq!(&report[16..18], &[0, 0x83]);
+        assert_eq!(&report[22..24], &[0, 10]);
+        assert_eq!(u16::from_be_bytes([report[28], report[29]]), 2970 & 0xfff);
+
+        // A packet of an older picture moves neither.
+        rate_packet(&mut feedback, 2972, 0x8042, false, TRAIL, 1200, ms(40));
+        let report = feedback.report(0x0d96_7839, ms(40)).unwrap();
+        assert_eq!(&report[16..18], &[0, 0x83]);
+        assert_eq!(&report[22..24], &[0, 20]);
+    }
+
+    /// The loss in a report is the longest run of sequence numbers missing since
+    /// the last one, up to 15, in the top four bits beside the count.
+    #[test]
+    fn a_rate_report_carries_the_longest_burst_lost_since_the_last() {
+        let mut loss = BurstLoss::default();
+        for sequence in [1, 2, 3, 6] {
+            loss.packet(9, sequence);
+        }
+        // Late, and a duplicate: neither takes the gap back.
+        loss.packet(9, 5);
+        loss.packet(9, 6);
+        loss.packet(9, 4);
+        loss.packet(9, 8);
+        assert_eq!(loss.take(), 2);
+        assert_eq!(loss.take(), 0, "each report starts afresh");
+
+        // Across the wrap, and capped at 15.
+        let mut loss = BurstLoss::default();
+        loss.packet(9, 0xfffe);
+        loss.packet(9, 1);
+        assert_eq!(loss.take(), 2);
+        loss.packet(9, 41);
+        assert_eq!(loss.take(), 15);
+
+        // Each strip numbers its own packets.
+        let mut loss = BurstLoss::default();
+        for (ssrc, sequence) in [(9, 100), (10, 5000), (9, 101), (10, 5001), (11, 7), (12, 9)] {
+            loss.packet(ssrc, sequence);
+        }
+        assert_eq!(loss.take(), 0);
+
+        let epoch = std::time::Instant::now();
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
+        for sequence in [10, 11, 15, 16] {
+            rate_packet(&mut feedback, sequence, 800, false, TRAIL, 100, epoch);
+        }
+        feedback.assembled();
+        let report = feedback.report(1, epoch).unwrap();
+        assert_eq!(report[28] >> 4, 3);
+        assert_eq!(feedback.report(1, epoch).unwrap()[28] >> 4, 0);
+    }
+
+    /// The estimate's filter: the first sample at once, at least 100 kbit/s; one
+    /// near the estimate a tenth of the way, which the report marks by its
+    /// lowest bit; three in a row well above or below replace it with their mean,
+    /// and a change of direction starts the three again; samples cap at
+    /// 60 Mbit/s.
+    #[test]
+    fn the_bandwidth_estimate_filters_its_samples_as_apples_viewer_does() {
+        let mut bandwidth = BandwidthEstimate::default();
+        assert_eq!(bandwidth.kbps(), 0, "none before a sample");
+        bandwidth.update(50_000.0);
+        assert_eq!(bandwidth.estimate, 100_000.0);
+        assert_eq!(bandwidth.kbps(), 96, "kbit/s in steps of 8");
+
+        let mut bandwidth = BandwidthEstimate::default();
+        bandwidth.update(1e9);
+        assert_eq!(bandwidth.kbps(), 60_000, "capped");
+
+        let at = |estimate| BandwidthEstimate {
+            estimate,
+            ..BandwidthEstimate::default()
+        };
+        let mut bandwidth = at(30e6);
+        bandwidth.update(30.1e6);
+        assert_eq!(bandwidth.estimate, 30.01e6);
+        assert_eq!(bandwidth.kbps(), 30_008 + 1, "eased");
+        bandwidth.update(30e6 - 150_000.0);
+        assert!(bandwidth.eased);
+
+        let mut bandwidth = at(30e6);
+        for sample in [50e6, 55e6] {
+            bandwidth.update(sample);
+            assert_eq!(bandwidth.estimate, 30e6);
+            assert_eq!(bandwidth.kbps(), 30_000, "not eased");
+        }
+        bandwidth.update(1e9);
+        assert_eq!(bandwidth.estimate, 55e6, "the mean of three, each capped");
+
+        let mut bandwidth = at(30e6);
+        for sample in [10e6, 12e6, 14e6] {
+            bandwidth.update(sample);
+        }
+        assert_eq!(bandwidth.estimate, 12e6);
+
+        // Up, up, down, up, up: no three in a row yet.
+        let mut bandwidth = at(30e6);
+        for sample in [50e6, 50e6, 10e6, 50e6, 50e6] {
+            bandwidth.update(sample);
+        }
+        assert_eq!(bandwidth.estimate, 30e6);
+        bandwidth.update(50e6);
+        assert_eq!(bandwidth.estimate, 50e6);
+
+        // A near sample in between starts the three again too.
+        let mut bandwidth = at(30e6);
+        for sample in [50e6, 50e6, 30e6, 50e6, 50e6] {
+            bandwidth.update(sample);
+        }
+        assert_eq!(bandwidth.estimate, 0.9 * 30e6 + 0.1 * 30e6);
+        // Under half the estimate is below it, however near.
+        let mut bandwidth = at(300_000.0);
+        bandwidth.update(140_000.0);
+        assert!(!bandwidth.eased);
+        assert_eq!(bandwidth.streak, -1);
+    }
+
+    /// A probe times one picture's packets from one that opens it, at most every
+    /// 2 s: the bytes after the first over the time from the first to the last,
+    /// once the train carries more than 250 of them. A train shorter than 8 ms is
+    /// a sample only from the third in a row.
+    #[test]
+    fn a_probe_times_one_pictures_packets() {
+        let epoch = std::time::Instant::now();
+        let us = |n: u64| epoch + std::time::Duration::from_micros(n);
+        let fragment: &[u8] = &[NAL_FU << 1, 1, 0x80];
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
+        let mut sequence = 0;
+        // `count` packets of `size` bytes of the picture `timestamp`, `gap` µs
+        // apart from `start`, the last marked.
+        let mut picture = |feedback: &mut RateFeedback,
+                           timestamp: u32,
+                           start: u64,
+                           count: u64,
+                           size: usize,
+                           gap: u64| {
+            for n in 0..count {
+                rate_packet(
+                    feedback,
+                    sequence,
+                    timestamp,
+                    n + 1 == count,
+                    fragment,
+                    size,
+                    us(start + n * gap),
+                );
+                sequence += 1;
+            }
+        };
+        // 10 packets 1 ms apart: 9 × 1200 bytes in 9 ms.
+        picture(&mut feedback, 800, 0, 10, 1200, 1000);
+        assert_eq!(feedback.bandwidth(), 0, "the train is open");
+        // Within 2 s of its end nothing is timed, nor does the train close.
+        picture(&mut feedback, 1600, 500_000, 10, 1200, 100);
+        assert_eq!(feedback.bandwidth(), 0);
+        picture(&mut feedback, 2400, 2_010_000, 10, 1200, 1000);
+        assert_eq!(feedback.bandwidth(), 9600, "9.6 Mbit/s at once");
+
+        // Each train closes at the next probe, 2 s on: 9.6 Mbit/s again, then
+        // 9.68.
+        picture(&mut feedback, 3200, 4_100_000, 10, 1210, 1000);
+        assert_eq!(feedback.bandwidth(), 9600 + 1, "eased");
+        picture(&mut feedback, 4000, 6_200_000, 2, 100, 1000);
+        assert_eq!(feedback.bandwidth.estimate, 0.9 * 9.6e6 + 0.1 * 9.68e6);
+        assert_eq!(feedback.bandwidth(), 9608 + 1);
+
+        // A train of 100 bytes after its first packet is no sample.
+        let before = feedback.bandwidth.estimate;
+        picture(&mut feedback, 4800, 8_300_000, 2, 1200, 1000);
+        assert_eq!(feedback.bandwidth.estimate, before);
+        assert_eq!(feedback.bandwidth(), 9608 + 1);
+
+        // Trains under 8 ms: the first two are dropped, the third counts.
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
+        rate_packet(&mut feedback, 0, 0, true, TRAIL, 100, epoch);
+        feedback.bandwidth.estimate = 10e6;
+        for (n, timestamp) in [800, 1600, 2400].into_iter().enumerate() {
+            picture(
+                &mut feedback,
+                timestamp,
+                n as u64 * 2_100_000,
+                10,
+                1250,
+                100,
+            );
+        }
+        assert_eq!(feedback.bandwidth.short, 2);
+        assert_eq!(feedback.bandwidth.streak, 0, "two dropped");
+        picture(&mut feedback, 3200, 3 * 2_100_000, 10, 1250, 100);
+        assert_eq!(feedback.bandwidth.streak, 1, "the third counts");
+        picture(&mut feedback, 4000, 4 * 2_100_000, 10, 1250, 100);
+        assert_eq!(feedback.bandwidth.streak, 2, "and the fourth");
+        // One of 8 ms or more starts the run of short ones again.
+        picture(&mut feedback, 4800, 5 * 2_100_000, 10, 1250, 1000);
+        picture(&mut feedback, 5600, 6 * 2_100_000, 10, 1250, 100);
+        assert_eq!(feedback.bandwidth.short, 0);
+        picture(&mut feedback, 6400, 7 * 2_100_000, 10, 1250, 100);
+        assert_eq!(feedback.bandwidth.short, 1);
+    }
+
+    /// A probe goes on through packets of its picture that do not open one, and
+    /// ends at the first of another picture that does not, which closes its train.
+    #[test]
+    fn a_probe_ends_at_a_packet_of_another_picture() {
+        let epoch = std::time::Instant::now();
+        let us = |n: u64| epoch + std::time::Duration::from_micros(n);
+        let mut feedback = RateFeedback::new(epoch, Codec::H264);
+        let fragment: &[u8] = &[H264_FU_A, 0x85];
+        let slice: &[u8] = &[0x41, 0x9a];
+        rate_packet(&mut feedback, 0, 800, false, fragment, 1000, us(0));
+        rate_packet(&mut feedback, 1, 800, false, fragment, 1000, us(1000));
+        rate_packet(&mut feedback, 2, 800, false, slice, 1000, us(10_000));
+        assert_eq!(feedback.bandwidth(), 0);
+        rate_packet(&mut feedback, 3, 1600, false, slice, 1000, us(30_000));
+        // 2000 bytes in 10 ms.
+        assert_eq!(feedback.bandwidth(), 1600);
+        assert_eq!(feedback.bandwidth.probe, None);
+
+        assert!(opens_probe(Codec::H264, &[0x67, 0]), "SPS");
+        assert!(opens_probe(Codec::H264, &[0x7d, 0]), "FU-B");
+        assert!(!opens_probe(Codec::H264, &[0x68, 0]));
+        assert!(opens_probe(Codec::Hevc, SPS));
+        assert!(!opens_probe(Codec::Hevc, VPS));
+        assert!(!opens_probe(Codec::Hevc, &aggregation(&[VPS, SPS])));
+        assert!(opens_probe(Codec::Hevc, &[0xa3, 0xc0, 0xe6, 0x92, 0]));
     }
 
     /// A lag that holds steady reads as no delay, one that grows as a queue builds
@@ -4679,12 +5310,16 @@ mod tests {
     fn the_reported_delay_is_a_queue_building_between_the_mac_and_here() {
         let epoch = std::time::Instant::now();
         let ms = |n: u64| epoch + std::time::Duration::from_millis(n);
-        let mut feedback = RateFeedback::new(epoch);
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
         // 30 pictures a second, 800 ticks of 24 kHz apart, each 5 ms in transit.
         let picture = |feedback: &mut RateFeedback, n: u64, queued: u64| {
-            feedback.received(
-                9,
+            rate_packet(
+                feedback,
+                n as u16,
                 0xffff_f000_u32.wrapping_add(n as u32 * 800),
+                true,
+                TRAIL,
+                100,
                 ms(n * 100 / 3 + 5 + queued),
             );
         };
@@ -4695,7 +5330,15 @@ mod tests {
 
         // Later packets of a picture arrive after its first and change nothing.
         let before = feedback.delay();
-        feedback.received(9, 0xffff_f000_u32.wrapping_add(299 * 800), ms(20_000));
+        rate_packet(
+            &mut feedback,
+            300,
+            0xffff_f000_u32.wrapping_add(299 * 800),
+            true,
+            TRAIL,
+            100,
+            ms(20_000),
+        );
         assert_eq!(feedback.delay(), before);
 
         // A queue growing by 10 ms a picture, to 300 ms.
@@ -4704,6 +5347,7 @@ mod tests {
         }
         let queued = feedback.delay();
         assert!((0.2..0.3).contains(&queued), "{queued}");
+        feedback.assembled();
         let report = feedback.report(1, ms(12_000)).unwrap();
         assert_eq!(
             u16::from_be_bytes([report[26], report[27]]),
@@ -4716,10 +5360,63 @@ mod tests {
         }
         assert!(feedback.delay() < 0.001, "{}", feedback.delay());
 
-        // A new stream is a new SSRC: its count and delay start again.
-        feedback.received(10, 5, ms(20_000));
+        // A new stream is a new SSRC: its count and delay start again, and its
+        // reports wait for a picture of it.
+        feedback.received(10, &header(0, 5, true), TRAIL, ms(20_000));
+        assert_eq!(
+            feedback.report(1, ms(20_000)),
+            None,
+            "nor before a picture of it is assembled"
+        );
+        feedback.assembled();
         let report = feedback.report(1, ms(20_000)).unwrap();
-        assert_eq!(&report[26..30], &[0, 0, 0, 1]);
+        assert_eq!(&report[26..30], &[0, 0, 0, 0]);
+    }
+
+    /// A lag more than 30 s off is discarded; more than 30 in a row start the
+    /// estimate again, from the picture after. Arrivals count in whole
+    /// milliseconds.
+    #[test]
+    fn the_delay_discards_a_spurious_lag() {
+        let mut delay = OneWayDelay::default();
+        // 30 pictures a second, a queue growing 1 ms a picture.
+        for n in 0..100u32 {
+            delay.sample(n * 800, n * 100 / 3 + n);
+        }
+        let queued = delay.owrd;
+        assert!(queued > 0.01, "{queued}");
+        let first = delay.first;
+        // The arrivals jump 40 s on.
+        for n in 100..131u32 {
+            delay.sample(n * 800, 40_000 + n * 100 / 3 + 100);
+            assert_eq!(delay.owrd, queued);
+            assert_eq!(delay.first, first);
+        }
+        delay.sample(131 * 800, 40_000 + 131 * 100 / 3 + 100);
+        assert_eq!(delay.first, None);
+        delay.sample(132 * 800, 40_000 + 132 * 100 / 3 + 100);
+        assert_eq!(delay.first, Some((132 * 800, 40_000 + 132 * 100 / 3 + 100)));
+        assert_eq!(delay.owrd, 0.0);
+
+        // A fraction of a millisecond is no lag.
+        let epoch = std::time::Instant::now();
+        let mut feedback = RateFeedback::new(epoch, Codec::Hevc);
+        for n in 0..50u64 {
+            let at = epoch
+                + std::time::Duration::from_micros(
+                    n * 100_000 / 3 + if n % 2 == 1 { 900 } else { 0 },
+                );
+            rate_packet(
+                &mut feedback,
+                n as u16,
+                n as u32 * 800,
+                true,
+                TRAIL,
+                100,
+                at,
+            );
+        }
+        assert!(feedback.delay() < 0.0005, "{}", feedback.delay());
     }
 
     #[test]
