@@ -1050,6 +1050,9 @@ pub struct RateFeedback {
     newest: Option<(u32, std::time::Instant, u32)>,
     /// Picture packets of this stream received.
     received: u32,
+    /// A picture of this stream has been assembled, which reports wait for, as
+    /// Apple's viewer's do.
+    assembled: bool,
     delay: OneWayDelay,
     bandwidth: BandwidthEstimate,
     loss: BurstLoss,
@@ -1063,6 +1066,7 @@ impl RateFeedback {
             ssrc: 0,
             newest: None,
             received: 0,
+            assembled: false,
             delay: OneWayDelay::default(),
             bandwidth: BandwidthEstimate::default(),
             loss: BurstLoss::default(),
@@ -1107,6 +1111,11 @@ impl RateFeedback {
         self.received = self.received.wrapping_add(1);
     }
 
+    /// A picture of the stream the last packet belonged to has been assembled.
+    pub fn assembled(&mut self) {
+        self.assembled = true;
+    }
+
     /// The one-way delay the next report carries, in seconds.
     pub fn delay(&self) -> f64 {
         self.delay.owrd
@@ -1117,10 +1126,13 @@ impl RateFeedback {
         self.bandwidth.kbps()
     }
 
-    /// The report from `ssrc` at `now`, once a picture packet has arrived to echo,
-    /// which starts the next report's loss afresh. The Mac takes it only alone in
-    /// its datagram.
+    /// The report from `ssrc` at `now`, once a picture of the stream has been
+    /// assembled, which starts the next report's loss afresh. The Mac takes it
+    /// only alone in its datagram.
     pub fn report(&mut self, ssrc: u32, now: std::time::Instant) -> Option<[u8; 32]> {
+        if !self.assembled {
+            return None;
+        }
         let (timestamp, at, count) = self.newest?;
         let millis = |d: std::time::Duration| d.as_millis().min(0xffff) as u16;
         let clock =
@@ -3965,6 +3977,10 @@ impl VideoLeg {
         // more. It starts over at the IDR [`MediaStream::show`] has asked for by
         // the time it is back in view, whose first packet may be the next one.
         if !self.shared.shown.load(std::sync::atomic::Ordering::Relaxed) {
+            // Nothing is assembled, and a picture's last packet stands for it.
+            if header.marker {
+                self.feedback.assembled();
+            }
             self.assembly.skip(&header);
             self.keyframe_request.settle();
             return Ok(Took::Nothing);
@@ -3978,6 +3994,7 @@ impl VideoLeg {
             }
             Depacketized::Lost => Ok(Took::Wants(Ask::Keyframe)),
             Depacketized::Unit(unit) => {
+                self.feedback.assembled();
                 // Only a stream that has had a picture it can go on from yields
                 // one, and one in strips can go on once it has the whole keyframe.
                 if self.assembly.whole() {
@@ -5028,6 +5045,12 @@ mod tests {
             rate_packet(&mut feedback, n, 0x8042, false, TRAIL, 1200, ms(1));
         }
         assert_eq!(
+            feedback.report(0x0d96_7839, at),
+            None,
+            "nothing before a picture is assembled"
+        );
+        feedback.assembled();
+        assert_eq!(
             feedback.report(0x0d96_7839, at).unwrap()[..],
             unhex("80cc00070d9678395243544c85000004008000000000000017a2000000000000")[..]
         );
@@ -5094,6 +5117,7 @@ mod tests {
         for sequence in [10, 11, 15, 16] {
             rate_packet(&mut feedback, sequence, 800, false, TRAIL, 100, epoch);
         }
+        feedback.assembled();
         let report = feedback.report(1, epoch).unwrap();
         assert_eq!(report[28] >> 4, 3);
         assert_eq!(feedback.report(1, epoch).unwrap()[28] >> 4, 0);
@@ -5317,6 +5341,7 @@ mod tests {
         }
         let queued = feedback.delay();
         assert!((0.2..0.3).contains(&queued), "{queued}");
+        feedback.assembled();
         let report = feedback.report(1, ms(12_000)).unwrap();
         assert_eq!(
             u16::from_be_bytes([report[26], report[27]]),
@@ -5329,8 +5354,15 @@ mod tests {
         }
         assert!(feedback.delay() < 0.001, "{}", feedback.delay());
 
-        // A new stream is a new SSRC: its count and delay start again.
+        // A new stream is a new SSRC: its count and delay start again, and its
+        // reports wait for a picture of it.
         feedback.received(10, &header(0, 5, true), TRAIL, ms(20_000));
+        assert_eq!(
+            feedback.report(1, ms(20_000)),
+            None,
+            "nor before a picture of it is assembled"
+        );
+        feedback.assembled();
         let report = feedback.report(1, ms(20_000)).unwrap();
         assert_eq!(&report[26..30], &[0, 0, 0, 0]);
     }

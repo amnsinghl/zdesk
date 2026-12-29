@@ -2369,7 +2369,7 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
   (virtual Mac, macOS 26.7.1, 2026-12-28). zDesk's 30 Hz display captures no
   faster than the stream's frame rate.
 - **zDesk.** It offers Apple's entries unchanged and reports as Apple's viewer
-  does: `RCTL` every 50 ms once a picture packet has arrived, with the delay,
+  does: `RCTL` every 50 ms once a picture has been assembled, with the delay,
   the bursty loss and the bandwidth estimate made as above from when the
   receiver reads each picture packet, and all of them starting again with each
   stream's SSRC. A packet's size is its RTP packet as received, header included
