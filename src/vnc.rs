@@ -866,18 +866,16 @@ struct DesktopState {
 }
 
 /// How long a resize may go unanswered before it is given up on. Not a pacing
-/// timeout: the Mac reads no client message while it is still writing an update,
-/// so a gateway that drains a 2x repaint slowly leaves a request unread for tens
-/// of seconds, and a second request overlapping the first is what crashes its
-/// agent. This only keeps a lost answer from pinning
-/// the cover and every later resize for the rest of the session.
+/// timeout: no second request goes out while one is outstanding, and this only
+/// keeps a lost answer from pinning the cover and every later resize for the
+/// rest of the session. A request without a stream of its own left unanswered
+/// this long starts the ride ([`HpResize::riding`]).
 const HP_RESIZE_STUCK: Duration = Duration::from_secs(30);
 /// How long a session riding another viewer's display waits for the answer to
 /// a request it sends anyway, with the picture held to [`HP_HOLD_REQUEST`]
 /// throughout ([`HpResize::riding`]). Short: while the owner's stream runs the
 /// Mac ignores the request, and the picture stays held for all of this. The
-/// Mac answered within about 2 s whenever it answered, and the hold leaves it
-/// no large update to write first, so it reads the request at once.
+/// Mac answered in about 1.5 s whenever it answered at all.
 const HP_RIDE_RETRY: Duration = Duration::from_secs(5);
 /// How long a High Performance density report waits for the window's viewport
 /// report. A window moved onto a screen of another density changes both, and
@@ -2291,11 +2289,10 @@ impl DisplayState {
 }
 
 /// How long a `SetServerScaling` is taken to be on its way. `screensharingd`
-/// answers one alone in the same millisecond (its log's `set scaling to` and
-/// `encode display info2` lines), but one queued behind a display switch waits
-/// for the switch: 3 s measured, switching to a virtual display just created.
-/// One unanswered this long was ignored, and a request repeated early is only
-/// a duplicate.
+/// handles one at once, and its answer came within milliseconds to a fraction
+/// of a second, behind a display switch sent just before it too. One
+/// unanswered this long was ignored, and a request repeated early is only a
+/// duplicate.
 const APPLE_SCALE_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
 
 type SharedDisplay = Arc<std::sync::Mutex<DisplayState>>;
@@ -3858,11 +3855,10 @@ async fn await_rekey<R: AsyncRead + Unpin>(
             }
             // Bell. Nothing to ring, and no reason to end the session over it.
             2 => {}
-            // Apple's MiscStatus (0x14): the Mac can send a pasteboard status
-            // notification in the cleartext window after AutoPasteboard(start)
-            // but before the rekey arrives. This happens after a server restart
-            // when the Mac has stale clipboard state from the previous session.
-            // Read and discard the body (u8 padding + u16 len + body).
+            // Apple's MiscStatus (0x14): one in the cleartext window, between
+            // AutoPasteboard(start) and the rekey, was once reported after a
+            // server restart and has not been seen since. Read and discard the
+            // body (u8 padding + u16 len + body) should one come.
             0x14 => {
                 reader.read_u8().await?; // padding
                 let len = reader.read_u16().await?;
@@ -5155,8 +5151,7 @@ fn uncover(shared: &Shared, sink: &VideoSink) {
 /// Say the media stream carries the picture once every display shown has had one
 /// from it: the canvas's, and a second display's in its tab while one is open.
 /// Pixel polling and the armed region narrow to [`HP_HOLD_REQUEST`] from then,
-/// or the Mac would go on pushing ZRLE for every change on screen — and it reads
-/// nothing from this side while it writes.
+/// or the Mac would go on pushing ZRLE for every change on screen.
 async fn stream_carries(shared: &Shared) -> anyhow::Result<()> {
     let carried = {
         let mut d = shared.desktop.lock().unwrap();
@@ -6285,7 +6280,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         info!(
                             "vnc: the Mac's user session changed: a login or a logout at the Mac"
                         );
-                        desktop.lock().unwrap().session_changed = true;
+                        if apple.as_ref().is_some_and(|a| a.virtual_display) {
+                            hp_session_changed(&shared, &sink).await?;
+                        }
                     }
                     _ => debug!("vnc: Apple status command {command}"),
                 }
@@ -8236,8 +8233,8 @@ async fn hp_select(shared: &Shared, id: u32, sink: &VideoSink) -> anyhow::Result
 /// And the server's *arming* has been dropped — a layout is emitted at a login, a
 /// lock and a fast-user-switch as well as at a real geometry change, and after any
 /// of them the server stops sending on its own. Not re-arming does not look like an
-/// error: the desktop keeps painting and the pointer silently freezes on whatever
-/// shape it last had.
+/// error: the server sends neither pixels nor cursor shapes from then on, only its
+/// heartbeat (`MiscStatus` 4), while the screen and the pointer go on changing.
 async fn read_display_layout<R: AsyncRead + Unpin>(
     reader: &mut R,
     shared: &Shared,
@@ -8406,11 +8403,7 @@ async fn read_display_layout<R: AsyncRead + Unpin>(
             if changed {
                 stream_stopped(&mut d, &shared.tab);
                 if let Some(media) = &shared.media {
-                    let mut media = media.lock().unwrap();
-                    if back {
-                        media.moved_back();
-                    }
-                    media.stopped();
+                    media.lock().unwrap().stopped();
                 }
             }
             if back {
@@ -8640,30 +8633,24 @@ async fn rearm_after_layout(
         .await
 }
 
-/// Whether `layout` has the Mac's session off the virtual display it had, which
-/// a login at the Mac does: the new user session's agent takes the connection
-/// over with only its own display, and the stream stopped. That is the first
-/// layout after the Mac says its user session changed, and any with the
-/// virtual-display bit clear after one with it set: a headless Mac's own display,
-/// the frame buffer it runs on, carries the bit too. Such a layout is not the
-/// session's desktop and is not applied. The first asks for the
-/// session's display again, as Apple's viewer does, and the browser is told the
-/// screen is not available until the stream delivers for it; the virtual display
-/// the Mac then makes is a display change like any other
-/// ([`MediaStream::moved_back`]).
-async fn hp_moved_off(
+/// Take the session off the virtual display it had and ask for it again: the
+/// Mac has moved the connection to another agent, which has only its own
+/// display, and the stream stopped with it. The browser is told the screen is
+/// not available until the stream delivers for the display the Mac makes then,
+/// which is a display change like any other, offered the stream on the message 1
+/// that comes with it ([`MediaStream::handed_over`]). `why` says what showed the
+/// move. Nothing again while the session already waits for its display back,
+/// unless `handed` says a login moved it to a new agent, which inherits no
+/// request and is asked again.
+async fn hp_move_off(
     shared: &Shared,
-    layout: &vnc_apple::Layout,
     sink: &VideoSink,
-) -> anyhow::Result<bool> {
+    why: &str,
+    handed: bool,
+) -> anyhow::Result<()> {
     let asked = {
         let mut d = shared.desktop.lock().unwrap();
-        let was = std::mem::replace(&mut d.on_virtual, layout.on_virtual_display);
-        let switched = std::mem::take(&mut d.session_changed);
-        if !switched && (layout.on_virtual_display || !(was || d.moved_off)) {
-            return Ok(false);
-        }
-        if d.moved_off {
+        if d.moved_off && !handed {
             None
         } else {
             d.moved_off = true;
@@ -8677,15 +8664,73 @@ async fn hp_moved_off(
         }
     };
     if let Some((w, h)) = asked {
-        warn!(
-            "vnc: the Mac moved the session off its virtual display, as a login at the Mac \
-             does, to a {}x{} display; asking for the {w}x{h} point virtual display again",
-            layout.backing.0, layout.backing.1
-        );
+        warn!("vnc: {why}; asking for the {w}x{h} point virtual display again");
         cover(&shared.desktop, sink).await?;
         tab_cover(&shared.tab, shared.media.as_ref()).await;
         shared.hp_wake.notify_one();
     }
+    Ok(())
+}
+
+/// The Mac said its user session changed (`MiscStatus` 17): a login at the Mac
+/// has moved the connection to the new session's agent, and its next layout is
+/// that agent's own display. A High Performance session asks for its display
+/// again at once, as Apple's viewer does on this status and on nothing else
+/// ([`hp_move_off`]). An `ard` session does not ask, as Apple's viewer does not
+/// in Standard, and is shown the display the Mac lays out.
+async fn hp_session_changed(shared: &Shared, sink: &VideoSink) -> anyhow::Result<()> {
+    shared.desktop.lock().unwrap().session_changed = true;
+    if shared.media.is_some() {
+        hp_move_off(
+            shared,
+            sink,
+            "the Mac's user session changed, as at a login at the Mac, which moves the \
+             session to the new session's own display",
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether `layout` is not the session's desktop and is not applied, because
+/// the Mac has the session off the virtual display it had:
+/// - the first layout after [`hp_session_changed`], the new agent's own display,
+///   in a session that has asked for its display again: the physical display, or
+///   on a headless Mac the frame buffer it runs on, which carries the
+///   virtual-display bit as the session's virtual display does;
+/// - while the session waits for its display back, any with that bit clear: the
+///   Mac lays out its own display twice;
+/// - with no status before it, one with the bit clear after one with it set,
+///   which also takes the session off and asks again ([`hp_move_off`]). That is
+///   zDesk's own, beyond Apple's viewer: the Mac moves a session riding another
+///   viewer's display to its physical one when the owner leaves, and says
+///   nothing else of it.
+async fn hp_moved_off(
+    shared: &Shared,
+    layout: &vnc_apple::Layout,
+    sink: &VideoSink,
+) -> anyhow::Result<bool> {
+    let unannounced = {
+        let mut d = shared.desktop.lock().unwrap();
+        let was = std::mem::replace(&mut d.on_virtual, layout.on_virtual_display);
+        if std::mem::take(&mut d.session_changed) {
+            return Ok(d.moved_off);
+        }
+        if d.moved_off {
+            return Ok(!layout.on_virtual_display);
+        }
+        was && !layout.on_virtual_display
+    };
+    if !unannounced {
+        return Ok(false);
+    }
+    let why = format!(
+        "the Mac moved the session off its virtual display to a {}x{} display, with no word \
+         of a user session changing, as when the viewer whose display it rode left",
+        layout.backing.0, layout.backing.1
+    );
+    hp_move_off(shared, sink, &why, false).await?;
     Ok(true)
 }
 
@@ -8699,7 +8744,7 @@ async fn hp_moved_off(
 /// server is tuned for: an X11 desktop asked for a distance in pulses it spends
 /// a notch apiece on scrolls in lurches.
 ///
-/// A Mac's pulse is worth about two pixels and has no horizontal axis, but
+/// A Mac's pulse is worth one point and has no horizontal axis, but
 /// Apple's protocol has a scroll message of its own, which Screen Sharing.app
 /// sends for its trackpad: an Apple subtype is sent the distance in it
 /// ([`vnc_apple::scroll_wheel`]), on both axes, whatever unit the delta came
@@ -9279,7 +9324,7 @@ fn translate_input(
                 return vec![wlshare_proto::scroll::scroll(px as i16, py as i16).to_vec()];
             }
             // A Mac is sent the distance too, on both axes, in Apple's own
-            // scroll message: its wheel bits buy two pixels a pulse and have no
+            // scroll message: its wheel bits buy one point a pulse and have no
             // horizontal axis. See docs/apple-vnc-889.md, "A Mac scrolls by a
             // distance".
             // A glide's scrolls go in a gesture, which a wheel's ends.
@@ -9521,7 +9566,7 @@ fn set_encodings(encodings: &[i32]) -> Vec<u8> {
 /// ([`vnc_apple::PUSH_PAUSED`]), then at the session's own interval again. Apple's
 /// viewer does the same while its window is minimised, covered or hidden, and
 /// nothing more: no request goes with either, and the Mac pushes what changed
-/// on its own some seconds after it is armed again. A High Performance session's
+/// on its own some time after it is armed again, when its sender next wakes. A High Performance session's
 /// picture is its media stream, which this would not touch, and its pushes are of
 /// one pixel, so it is left alone, and so is every session that is not a Mac's.
 /// Before the first arming the pause is only recorded, for that arming to carry.
@@ -16749,11 +16794,11 @@ mod tests {
         reader.await.unwrap();
     }
 
-    /// The circle a busy Mac closed, with the server's half of it held still: input
+    /// A server that is not reading, its half of the socket held still: input
     /// the server has not read fills its socket, and the loop must go on reading
     /// pixels anyway — asking for the next update behind that input rather than
-    /// waiting, with the uplink held, for a server that reads nothing until it has
-    /// been read from.
+    /// waiting, with the uplink held, for a server that may read nothing until it
+    /// has been read from.
     #[tokio::test]
     async fn a_server_that_is_not_reading_is_still_read_from() {
         // Sixteen bytes of socket, and nobody reading the other end of it.
@@ -18421,14 +18466,14 @@ mod tests {
         assert_eq!(state.apple_pointer(1440, 900), (1440, 900));
     }
 
-    /// A login at the Mac moves the session to the physical display: its layout
-    /// is not applied and polling holds to a pixel, the newest display the session
-    /// asked for is asked for again in place of one the old agent left unanswered,
-    /// and the virtual display the Mac makes then is offered the stream on the
-    /// ports it named at the start, since it names none again, though an offer
-    /// was out to the old agent.
+    /// A login at the Mac: on the status the session asks at once for the newest
+    /// display it asked for, in place of one the old agent left unanswered, with
+    /// polling held to a pixel. The new agent's display that follows is not
+    /// applied, nor its duplicate, and the virtual display the Mac makes then is
+    /// offered the stream once, on the message 1 that comes with it, though an
+    /// offer was out to the old agent.
     #[tokio::test]
-    async fn a_session_moved_off_its_virtual_display_asks_for_it_again() {
+    async fn a_high_performance_session_asks_for_its_display_again_on_the_status() {
         let flagged = |size: (u16, u16), flags: u32| {
             let mut wire = layout_payload(None, &[(9, size, size, 0x01)]);
             wire[2 + 0x0e..2 + 0x12].copy_from_slice(&flags.to_be_bytes());
@@ -18467,20 +18512,10 @@ mod tests {
             d.hp.since = Some(tokio::time::Instant::now());
         }
 
-        let physical = flagged((1280, 800), 0x4);
-        assert!(
-            !read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
-                .await
-                .unwrap()
-        );
+        hp_session_changed(&shared, &sink).await.unwrap();
         {
             let mut d = desktop.lock().unwrap();
-            assert_eq!(
-                d.size,
-                (1600, 1000),
-                "the physical display is not the desktop"
-            );
-            assert!(d.moved_off && d.covered);
+            assert!(d.moved_off && d.covered, "asked on the status itself");
             assert_eq!(
                 d.poll_size(),
                 HP_HOLD_REQUEST,
@@ -18495,10 +18530,23 @@ mod tests {
             assert!(!d.hp_noop((1600, 1000)), "though the desktop has its size");
             d.hp.want = None;
         }
-        read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
-            .await
-            .unwrap();
-        assert_eq!(desktop.lock().unwrap().hp.want, None, "asked for once");
+
+        let physical = flagged((1280, 800), 0x4);
+        for _ in 0..2 {
+            assert!(
+                !read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
+                    .await
+                    .unwrap()
+            );
+            let d = desktop.lock().unwrap();
+            assert_eq!(
+                d.size,
+                (1600, 1000),
+                "the new agent's display is not the desktop, nor its duplicate"
+            );
+            assert!(d.moved_off);
+            assert_eq!(d.hp.want, None, "asked for once");
+        }
         assert_eq!(
             media.lock().unwrap().offer(&[(1600, 1000)]),
             None,
@@ -18514,9 +18562,27 @@ mod tests {
         .await
         .unwrap();
         assert!(!desktop.lock().unwrap().moved_off);
+        let mut media = media.lock().unwrap();
+        assert_eq!(
+            media.offer(&[(1600, 1000)]),
+            None,
+            "no offer before the display's message 1"
+        );
+        assert!(media.deadline().is_some(), "its ports are owed");
+        media.test_named();
         assert!(
-            media.lock().unwrap().offer(&[(1600, 1000)]).is_some(),
-            "offered with no ports named again"
+            media.offer(&[(1600, 1000)]).is_some(),
+            "offered on the message 1"
+        );
+        // The Mac's answer, empty blobs and all.
+        let answer = [
+            0x00, 0x02, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(media.on_reply(&answer).unwrap().answered);
+        assert_eq!(
+            media.offer(&[(1600, 1000)]),
+            None,
+            "one offer for the display"
         );
     }
 
@@ -18632,10 +18698,10 @@ mod tests {
 
     /// A headless Mac's own display is the frame buffer it runs on, and its layout
     /// carries the virtual-display bit as the session's virtual display does. So
-    /// after the Mac says its user session changed, the next layout is taken for
-    /// the new agent's display whatever its bit says: not applied, the session's
-    /// display asked for again, and the virtual display the Mac makes then offered
-    /// the stream with no ports named again.
+    /// after the Mac says its user session changed, which asks for the session's
+    /// display again, the next layout is taken for the new agent's display
+    /// whatever its bit says and is not applied, and the virtual display the Mac
+    /// makes then is offered the stream on the message 1 that comes with it.
     #[tokio::test]
     async fn a_headless_mac_moves_the_session_off_by_its_status_not_its_flags() {
         let virtual_flags = |size: (u16, u16)| {
@@ -18671,7 +18737,7 @@ mod tests {
         media.lock().unwrap().test_offered(&[(1920, 945)]);
         desktop.lock().unwrap().covered = false;
 
-        desktop.lock().unwrap().session_changed = true;
+        hp_session_changed(&shared, &sink).await.unwrap();
         let headless = virtual_flags((1920, 1080));
         assert!(
             !read_display_layout(&mut headless.as_slice(), &shared, true, &sink)
@@ -18698,10 +18764,163 @@ mod tests {
         .await
         .unwrap();
         assert!(!desktop.lock().unwrap().moved_off);
-        assert!(
-            media.lock().unwrap().offer(&[(1920, 945)]).is_some(),
-            "offered with no ports named again"
+        let mut media = media.lock().unwrap();
+        assert_eq!(
+            media.offer(&[(1920, 945)]),
+            None,
+            "no offer before the display's message 1"
         );
+        media.test_named();
+        assert!(
+            media.offer(&[(1920, 945)]).is_some(),
+            "offered on the message 1"
+        );
+    }
+
+    /// An `ard` session on a virtual display does not ask for it again on the
+    /// status, as Apple's viewer does not outside High Performance: the new
+    /// agent's display is laid out as any other, and neither it nor a second
+    /// layout like it takes the session off.
+    #[tokio::test]
+    async fn a_standard_virtual_display_session_does_not_ask_again_on_the_status() {
+        let flagged = |size: (u16, u16), flags: u32| {
+            let mut wire = layout_payload(None, &[(9, size, size, 0x01)]);
+            wire[2 + 0x0e..2 + 0x12].copy_from_slice(&flags.to_be_bytes());
+            wire
+        };
+        let (uplink, _sent) = test_uplink();
+        let (sink, _rx) = test_sink();
+        let desktop = shared_desktop((1600, 1000), None, None);
+        let shared = test_shared(uplink, Arc::clone(&desktop), test_shadow((1600, 1000)));
+        read_display_layout(
+            &mut flagged((1600, 1000), 0x5).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        hp_session_changed(&shared, &sink).await.unwrap();
+        {
+            let d = desktop.lock().unwrap();
+            assert!(!d.moved_off, "nothing asked on the status");
+            assert_eq!(d.hp.want, None);
+        }
+        let physical = flagged((1280, 800), 0x4);
+        for _ in 0..2 {
+            read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
+                .await
+                .unwrap();
+            let d = desktop.lock().unwrap();
+            assert!(!d.moved_off, "the bit is no trigger after the status");
+            assert_eq!(d.size, (1280, 800), "the Mac's display is laid out");
+        }
+    }
+
+    /// zDesk's own, beyond Apple's viewer: with no status before it, a layout
+    /// with the virtual-display bit clear after one with it set takes the session
+    /// off and asks for its display again, as the Mac moves a session riding
+    /// another viewer's display to its physical one when that viewer leaves.
+    #[tokio::test]
+    async fn an_unannounced_move_to_the_physical_display_asks_for_the_display_again() {
+        let flagged = |size: (u16, u16), flags: u32| {
+            let mut wire = layout_payload(None, &[(9, size, size, 0x01)]);
+            wire[2 + 0x0e..2 + 0x12].copy_from_slice(&flags.to_be_bytes());
+            wire
+        };
+        let (uplink, _sent) = test_uplink();
+        let (sink, _rx) = test_sink();
+        let desktop = shared_desktop((1600, 1000), None, None);
+        let shared = test_shared(uplink, Arc::clone(&desktop), test_shadow((1600, 1000)));
+        read_display_layout(
+            &mut flagged((1600, 1000), 0x5).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        let physical = flagged((1280, 800), 0x4);
+        assert!(
+            !read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
+                .await
+                .unwrap()
+        );
+        {
+            let mut d = desktop.lock().unwrap();
+            assert!(d.moved_off);
+            assert_eq!(
+                d.size,
+                (1600, 1000),
+                "the physical display is not the desktop"
+            );
+            assert_eq!(d.hp.want, Some(d.hp_first_points()), "its display, again");
+            d.hp.want = None;
+        }
+        read_display_layout(&mut physical.as_slice(), &shared, true, &sink)
+            .await
+            .unwrap();
+        assert_eq!(desktop.lock().unwrap().hp.want, None, "asked for once");
+    }
+
+    /// A login at the Mac while the session waits for its display back after an
+    /// unannounced move hands it to a new agent, which inherits no request: the
+    /// display is asked for again.
+    #[tokio::test]
+    async fn a_login_while_waiting_after_an_unannounced_move_asks_the_new_agent() {
+        let flagged = |size: (u16, u16), flags: u32| {
+            let mut wire = layout_payload(None, &[(9, size, size, 0x01)]);
+            wire[2 + 0x0e..2 + 0x12].copy_from_slice(&flags.to_be_bytes());
+            wire
+        };
+        let (uplink, _sent) = test_uplink();
+        let (sink, _rx) = test_sink();
+        let desktop = shared_desktop((1600, 1000), None, None);
+        desktop.lock().unwrap().media_stream = true;
+        let addr = "127.0.0.1:5900".parse().unwrap();
+        let receive = vnc_apple_media::Receive::Hevc { strips: true };
+        let media: SharedMedia = Arc::new(std::sync::Mutex::new(
+            MediaStream::new(vnc_apple_media::Route::direct(addr, addr), receive, 1).0,
+        ));
+        let shared = Shared {
+            media: Some(Arc::clone(&media)),
+            ..test_shared(uplink, Arc::clone(&desktop), test_shadow((1600, 1000)))
+        };
+        read_display_layout(
+            &mut flagged((1600, 1000), 0x5).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+        read_display_layout(
+            &mut flagged((1280, 800), 0x4).as_slice(),
+            &shared,
+            true,
+            &sink,
+        )
+        .await
+        .unwrap();
+        let points = {
+            let mut d = desktop.lock().unwrap();
+            assert!(d.moved_off, "moved off unannounced");
+            let points = d.hp.want.take().expect("asked of the old agent");
+            d.hp.phase = HpPhase::InFlight(points);
+            d.hp.since = Some(tokio::time::Instant::now());
+            points
+        };
+
+        hp_session_changed(&shared, &sink).await.unwrap();
+        let d = desktop.lock().unwrap();
+        assert_eq!(
+            d.hp.phase,
+            HpPhase::Idle,
+            "the old agent's request is let go"
+        );
+        assert_eq!(d.hp.want, Some(points), "and asked of the new agent");
     }
 
     /// A session that asked for two virtual displays shows one of the two the
@@ -19185,8 +19404,9 @@ mod tests {
 
     /// A layout does three things, and the third is the one that is easy to miss:
     /// it resizes, it reports the screens, and it re-arms the server. Without the
-    /// re-arm the desktop keeps painting and only the pointer silently freezes, so
-    /// nothing else here would catch its absence.
+    /// re-arm the server sends no pixels and no cursor shapes, only its heartbeat
+    /// (`MiscStatus` 4), and the session raises no error, so nothing else here
+    /// would catch its absence.
     #[tokio::test]
     async fn a_display_layout_resizes_reports_and_re_arms() {
         let (uplink, sent) = test_uplink();

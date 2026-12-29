@@ -515,8 +515,8 @@ impl EventCipher {
     /// A press or release of the pointer's buttons, as Apple's encrypted input
     /// event (`0x10`) carries it: with the click count the press belongs to.
     /// The plain pointer event carries none, and the Mac then chains clicks
-    /// itself, by a double-click interval its agent read when the user logged
-    /// in; given a count, it posts the event with that count and chains
+    /// itself, by a double-click interval its agent read when it started, at a
+    /// session's start; given a count, it posts the event with that count and chains
     /// nothing. So a double-click is one where the browser saw one, as in
     /// Apple's viewer. See docs/apple-vnc-889.md, "A click carries its count".
     ///

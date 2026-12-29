@@ -58,8 +58,10 @@
 //! for with even sides ([`crate::vnc_apple::VirtualMode::even_sided`]).
 //!
 //! Its bitrate entries are Apple's, and so is what bounds them: the Mac's rate
-//! controller walks the picture's target between 20 and 60 Mbit/s by the one-way delay this
-//! side reports ([`RateFeedback`]), every 50 ms as Apple's viewer does.
+//! controller walks the picture's target between 20 and 60 Mbit/s by the reports this
+//! side sends ([`RateFeedback`]), every 50 ms as Apple's viewer does. Of what they
+//! carry, only the one-way delay moves it here: a delay that holds or grows lowers
+//! it, and one that slowly falls does not.
 //!
 //! The stream itself is HEVC Range Extensions, 4:4:4, full-range BT.709, RTP payload
 //! type 100 packed as RFC 7798: single NAL units, aggregation packets and
@@ -67,9 +69,11 @@
 //! strips ([`Strips`]). [`Depacketizer`] reassembles access units from it, and a
 //! lost packet costs a refresh ([`rtcp_refresh`]): a picture the Mac predicts from
 //! one this side acknowledged ([`rtcp_reference_ack`]), in place of an IDR. Where
-//! nothing is left to predict from, a PLI ([`rtcp_pli`]) brings an IDR within tens
-//! of milliseconds. The Mac drops either request when its last keyframe is under a
-//! second old, so one stays owed until a picture comes of it.
+//! nothing is left to predict from, a PLI ([`rtcp_pli`]) brings an IDR with the next
+//! frame the Mac's capture hands its encoder, which on a still screen waits for its
+//! next change. The Mac drops either request when the last one it accepted is under
+//! its least gap old, 1 s with one tile, so one stays owed until a picture comes of
+//! it.
 
 use std::io::Write as _;
 
@@ -1025,9 +1029,10 @@ pub fn rtcp_pli(ssrc: u32, media_ssrc: u32) -> [u8; 12] {
 /// The picture leg's RTP clock, in ticks a second.
 const VIDEO_CLOCK: f64 = 24_000.0;
 
-/// The bandwidth estimate a rate report carries, in kbit/s: the controller's
-/// 60 Mbit/s ceiling. The Mac's controller moves on the one-way delay alone, and
-/// this side makes no estimate of its own.
+/// The bandwidth estimate a rate report carries, in kbit/s. The Mac's controller
+/// takes the estimate as a ceiling on its target, down to its 20,771 kbit/s floor,
+/// and its highest target is 58,448 kbit/s, so this one never binds. This side
+/// makes no estimate of its own.
 const REPORTED_BANDWIDTH: u16 = 60_000;
 
 /// What the Mac's rate controller hears from this side: the `RCTL` report Apple's
@@ -2511,9 +2516,8 @@ impl Receive {
 /// display change, never in reply to an offer, and each naming is good for one
 /// offer.
 ///
-/// Only one offer is ever out: a second one, sent while the first's capture was
-/// starting, failed to start (`error 32000`) and left a display stream behind that
-/// crashed WindowServer when the virtual display went away.
+/// Only one offer is ever out, as with Apple's viewer: it offers once per
+/// message 1, and never before the previous offer is answered.
 ///
 /// A session with two virtual displays has a video leg for each, offered, answered
 /// and taken down together: one offer names both, and the Mac sends the second
@@ -2805,7 +2809,8 @@ impl MediaStream {
 
     /// Ask the Mac for an IDR of display `leg`, with a PLI on its picture's leg: a
     /// passed stream's browser has to start over, after a reattach or its own
-    /// decoder's failure. The Mac answers within tens of milliseconds.
+    /// decoder's failure. The Mac answers with the next frame its capture hands
+    /// the encoder, which on a screen past its repeats waits for the next change.
     pub fn want_keyframe(&self, leg: usize) {
         if let Some(leg) = self.legs.get(self.leg_of(leg)) {
             leg.keyframe_wanted.notify_one();
@@ -2874,23 +2879,15 @@ impl MediaStream {
 
     /// The Mac moved the session to another user session's agent, at a login at
     /// the Mac, and the stream stopped. The new agent inherits no offer, so one
-    /// still unanswered is let go with the rest.
+    /// still unanswered is let go with the rest. The virtual display it makes
+    /// again is a display change like any other ([`Self::stopped`]): the Mac
+    /// names its ports for it in a message 1, and that permits its one offer.
     pub fn handed_over(&mut self) {
         self.pending = false;
         self.set_up = false;
+        self.invited = false;
         self.offered = None;
         self.owed = Owed::Nothing;
-    }
-
-    /// The Mac has made the session a virtual display again after moving it off
-    /// its own, at a login at the Mac: the new user session's agent took the
-    /// connection over with the stream stopped and names no ports for it, and an
-    /// offer starts its stream on the ports named at the start.
-    pub fn moved_back(&mut self) {
-        self.invited = true;
-        if matches!(self.owed, Owed::Ports(_)) {
-            self.owed = Owed::Nothing;
-        }
     }
 
     /// A picture of `size` came from the receiver for display `leg`. Each one of
@@ -2960,6 +2957,13 @@ impl MediaStream {
         self.stopped();
         self.invited = true;
         assert!(self.offer(sizes).is_some(), "no offer for {sizes:?}");
+    }
+
+    /// The Mac's message 1, noted as [`Self::on_reply`] notes it, without the
+    /// binding of its ports, which takes an address of this host's.
+    #[cfg(test)]
+    pub(crate) fn test_named(&mut self) {
+        self.named();
     }
 
     /// The Mac's report of RTCP packet type `kind` on display `leg`'s leg, as
@@ -3132,6 +3136,14 @@ impl MediaStream {
             .unwrap_or_else(|| anyhow::anyhow!("its receiver stopped"))
     }
 
+    /// The Mac named its ports (message 1), which permits one offer.
+    fn named(&mut self) {
+        self.invited = true;
+        if matches!(self.owed, Owed::Ports(_)) {
+            self.owed = Owed::Nothing;
+        }
+    }
+
     /// Act on an encoding-1010 rectangle, and say what it was ([`Replied`]).
     ///
     /// An error ends the session: the Mac refused the stream, or described one this
@@ -3154,10 +3166,7 @@ impl MediaStream {
                     videos.len(),
                     self.legs.len()
                 );
-                self.invited = true;
-                if matches!(self.owed, Owed::Ports(_)) {
-                    self.owed = Owed::Nothing;
-                }
+                self.named();
                 let down = self.offered.is_some();
                 if down {
                     log::debug!(
@@ -3298,10 +3307,12 @@ pub const STREAM_START: std::time::Duration = std::time::Duration::from_secs(10)
 /// change, which stops the stream, owes nothing until its offer.
 pub const STREAM_SILENCE: std::time::Duration = std::time::Duration::from_secs(48);
 
-/// The least time between two keyframe requests. The Mac answers one in tens of
-/// milliseconds; this keeps a burst of losses from asking for one per packet. It
-/// is also how often a request the Mac dropped is made again: with one picture
-/// to a frame the Mac drops any that comes within a second of its last keyframe.
+/// The least time between two keyframe requests. The Mac answers one with the
+/// next frame its capture hands the encoder; this keeps a burst of losses from
+/// asking for one per packet. It is also how often a request the Mac dropped is
+/// made again: with one picture to a frame the Mac drops any that comes within
+/// 1 s of the last request it accepted, and on a still screen nothing else shows
+/// that the request was dropped.
 const PLI_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How often the Mac's rate controller is sent a [`RateFeedback`] report: Apple's
@@ -3496,8 +3507,8 @@ enum Ask {
 
 /// A picture still to come on a leg: asked for as soon as the leg's stream has
 /// an SSRC to name, and again every [`PLI_INTERVAL`] until one arrives, since
-/// the Mac drops a request made too soon after its last keyframe and a still
-/// screen sends nothing more to show that it did.
+/// the Mac drops a request made too soon after the last one it accepted and a
+/// still screen sends nothing more to show that it did.
 #[derive(Default)]
 struct KeyframeRequest {
     owed: Option<Ask>,
@@ -4105,7 +4116,7 @@ impl Onward {
 /// How long a frame some of whose strips have come waits for the rest before the
 /// last that came is passed on as its frame's last. Nothing says how many strips a frame has: the next
 /// frame's first strip does, or this. The Mac codes a frame's strips one after
-/// another, and they arrived up to 7 ms apart.
+/// another, and they came in order, strip 0 to strip 3.
 const STRIP_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// The sound leg on the receive task's side: authenticated, decrypted access units
@@ -5807,6 +5818,52 @@ mod tests {
         // A new agent holds no stream until one is answered.
         m.handed_over();
         assert!(!m.streaming());
+    }
+
+    /// A login at the Mac hands the session to another agent, and the virtual
+    /// display that comes back is offered once, on its message 1, with the
+    /// ports owed until then.
+    #[test]
+    fn the_display_back_after_a_login_is_offered_once_on_its_message_1() {
+        let mut m = media();
+        offer_on_ports(&mut m, (1600, 1000));
+        m.handed_over();
+        assert!(!m.pending(), "the old agent's offer is let go");
+        // The virtual display back, its layout ahead of its message 1.
+        m.stopped();
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "nothing before message 1"
+        );
+        let due = m.deadline().expect("the ports are owed");
+        let unnamed = m.overdue(due).expect("overdue at the deadline");
+        assert!(unnamed.to_string().contains("named no ports"), "{unnamed}");
+
+        m.on_reply(&unhex(PORTS)).unwrap_err();
+        assert!(m.offer(&[(1600, 1000)]).is_some(), "offered on message 1");
+        assert!(m.on_reply(&unhex(ANSWER)).unwrap().answered);
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "one offer for the naming"
+        );
+    }
+
+    /// A naming the old agent made that no offer took is not carried over a
+    /// login: the display back waits for the new agent's message 1.
+    #[test]
+    fn a_login_lets_the_old_agents_naming_go() {
+        let mut m = media();
+        offer_on_ports(&mut m, (1600, 1000));
+        m.stopped();
+        m.test_named();
+        m.handed_over();
+        m.stopped();
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "nothing on the old agent's naming"
+        );
+        m.test_named();
+        assert!(m.offer(&[(1600, 1000)]).is_some(), "offered on message 1");
     }
 
     /// A refusal is an error, which ends the session as it ends Apple's viewer's.

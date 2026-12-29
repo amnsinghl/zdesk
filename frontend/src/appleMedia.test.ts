@@ -40,7 +40,7 @@ async function choose(): Promise<boolean> {
 const hex = (bytes: Uint8Array) =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
-/** The Mac's AudioSpecificConfig, and the ES_Descriptor Safari decoded it inside. */
+/** The Mac's AudioSpecificConfig, and the same inside an ES_Descriptor. */
 const CONFIG = "f8e65000";
 const DESCRIPTOR = "03180001000413401500180000000000000000000504f8e65000";
 
@@ -114,14 +114,14 @@ function browser(
 
 const yes = async () => ({ supported: true });
 
-test("the ES_Descriptor is the one Safari decoded the Mac's sound inside", () => {
+test("the ES_Descriptor wraps the Mac's AudioSpecificConfig, byte for byte", () => {
   assert.equal(
     hex(esDescriptor(Uint8Array.of(0xf8, 0xe6, 0x50, 0x00))),
     DESCRIPTOR,
   );
 });
 
-test("a browser that decodes the bare configuration, as Chrome does, is played with it", async () => {
+test("a browser that decodes the bare configuration, as Chrome and Safari do, is played with it", async () => {
   const asked = browser(yes, (description) =>
     description === CONFIG ? "sound" : "error",
   );
@@ -139,7 +139,7 @@ test("a browser that decodes the bare configuration, as Chrome does, is played w
   assert.equal(hex(config.description as Uint8Array), CONFIG);
 });
 
-test("a browser that decodes only the ES_Descriptor, as Safari does, is played with that", async () => {
+test("a browser that decodes only the ES_Descriptor is played with that", async () => {
   const asked = browser(yes, (description) =>
     description === DESCRIPTOR ? "sound" : "error",
   );
