@@ -2243,21 +2243,22 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
 
   ```text
   +0  u8   0x85
-  +1  u8   a delay in 20 ms units, which the Mac ignores; 0 is accepted
+  +1  u8   0
   +2  u16  4, the payload's length in words after this field
-  +4  u16  echo: the last received picture packet's RTP timestamp >> 8
+  +4  u16  echo: the RTP timestamp of the newest picture's first packet >> 8
   +6  u32  zero
   +10 u16  milliseconds since that packet arrived
   +12 u16  the viewer's clock, in 1/1024 s
   +14 u16  one-way relative delay, seconds x 8192, at most 0xffff
-  +16 u16  bursty loss (top 4 bits) | picture packets received mod 4096
+  +16 u16  bursty loss, at most 15 (top 4 bits) | picture packets received
+           before that packet, mod 4096
   +18 u16  bandwidth estimate, kbit/s
   ```
 
-  Apple's receiver puts a delay from its own statistics, in milliseconds, into
-  the second byte, divided by 20. Read from the code, the Mac decodes it back
-  to milliseconds and leaves it out of what it hands its rate controller. The
-  echo, the hold time, the clock, the one-way delay, the loss and count, and the
+  Apple's viewer sends 0 in the second byte (Apple's code for macOS 26.7.1,
+  read 2026-12-28). Read from the code, the Mac decodes that byte as a delay in
+  20 ms units and leaves it out of what it hands its rate controller. The echo,
+  the hold time, the clock, the one-way delay, the loss and count, and the
   bandwidth estimate all reach the controller.
 
 - **The echo.** The Mac keeps a history of what it sent keyed by the picture
@@ -2283,9 +2284,10 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
   down by about a millisecond a second left the target at the top. That is
   what the receiver's delay below reports for a queue standing at a
   bottleneck, its long average creeping toward the lag, so on a link shaped to
-  30 Mbit/s with zDesk's own reports the target went back to the top and held,
-  while the encoder sent more than the link carried and the link dropped the
-  rest (virtual Mac, macOS 26.7.1, 2026-12-28).
+  30 Mbit/s, reports carrying the delay alone, with no loss and an estimate
+  that never binds, let the target go back to the top and hold, while the
+  encoder sent more than the link carried and the link dropped the rest
+  (virtual Mac, macOS 26.7.1, 2026-12-28).
 - **What does not move it.** Loss in the received count does not, nor the
   link's own loss. A count reporting 44% lost for 30 s, or 30% for two minutes,
   and 40% of the picture's datagrams dropped on the way left the target at the
@@ -2304,15 +2306,44 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
   it down, and the rest of the controller's state with it; the encoder went on
   at that target. It neither recovered nor fell to the floor (virtual Mac,
   macOS 26.7.1, 2026-12-28).
-- **The receiver's delay.** Apple's receiver takes one sample per picture, from
-  its first packet: the lag is the packet's arrival less its RTP timestamp at
-  24 kHz, both counted from the stream's first picture, so no clock is shared
-  with the Mac. A short average (0.9 of itself, 0.1 of the lag) follows the lag
-  and a long one (0.9999 and 0.0001) settles on its floor; the delay reported is
-  the short less the long, and when that goes negative the long one takes the
-  short one's value and the delay is 0. A lag more than 30 s from either average
-  starts the estimate again. It is the delay of a queue building between the
-  sender and the receiver's socket, and nothing after the socket enters it.
+- **The receiver's delay.** Apple's receiver takes one sample per picture newer
+  than the last, from its first packet: the lag is the packet's arrival, in whole
+  milliseconds, less its RTP timestamp at 24 kHz, both counted from the stream's
+  first picture, so no clock is shared with the Mac. The Mac's stream runs at
+  24 kHz against the receiver's clock (Mac mini, macOS 27.3.1, 2026-12-28). A
+  short average (0.9 of itself, 0.1 of the lag) follows the lag and a long one
+  (0.9999 and 0.0001) settles on its floor, both starting at the second
+  picture's lag; the delay reported is the short less the long, and when that
+  goes negative the long one takes the short one's value and the delay is 0. A
+  lag more than 30 s from either average is discarded, and more than 30 in a row
+  start the estimate again from the next picture, unless a gap in the pictures
+  comes with one: an interval more than ten times the average. It is the delay
+  of a queue building between the sender and the receiver's socket, and nothing
+  after the socket enters it (Apple's code for macOS 26.7.1, read 2026-12-28).
+- **The bursty loss.** A picture packet whose sequence number is ahead of the
+  highest seen by more than one counts the numbers it skipped as a run lost; one
+  older than the highest, or a duplicate, counts nothing, so a packet that
+  arrives late does not take its loss back. The report carries the longest run
+  since the last report, at most 15, and each report starts it again (Apple's
+  code for macOS 26.7.1, read 2026-12-28).
+- **The bandwidth estimate.** Apple's viewer times one picture's packets as a
+  train. A probe opens at a fragment of a NAL unit, a sequence parameter set (of
+  the HEVC's parameter sets only that one) or the Mac's own probe packet, and
+  goes on through the rest of that picture's packets; its sample is the bytes
+  after its first packet, as received, over the time from the first to the
+  last, once they are more than 250. A probe comes at most every 2 s from the
+  end of the last. Samples are capped at 60 Mbit/s. The first becomes the
+  estimate, at least 100 kbit/s. One within 200 kbit/s of the estimate, and
+  between half of it and half as much again, moves it a tenth of the way; three
+  in a row further above it, or further below, replace it with their mean, and
+  a change of direction starts the three again. A train shorter than 8 ms counts
+  only from the third such in a row. The report carries the estimate in kbit/s
+  rounded down to a multiple of 8, one more when the last sample moved it a
+  tenth of the way, and 0 before the first sample (Apple's code for macOS
+  26.7.1, read 2026-12-28). A picture's packets leave the Mac as one burst, so
+  behind a slower link they queue and the train reads the link's rate; over a
+  LAN it reads more than 60 Mbit/s and the estimate settles at 60,000, under
+  which the target held the top tier (Mac mini, macOS 27.3.1, 2026-12-28).
 - **Which entry is the ceiling.** Each bitrate entry of the offer names, as
   bits of its third field, the connections and modes it applies to. Screen
   Sharing's stream matches one of Apple's entries, the 60 Mbit/s one whose
@@ -2338,13 +2369,26 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
   (virtual Mac, macOS 26.7.1, 2026-12-28). zDesk's 30 Hz display captures no
   faster than the stream's frame rate.
 - **zDesk.** It offers Apple's entries unchanged and reports as Apple's viewer
-  does: `RCTL` every 50 ms once a picture packet has arrived, the delay
-  estimated as above from when the receiver reads each picture packet, loss 0
-  and a bandwidth estimate of 60000 kbit/s, which never binds, and the count and
-  the delay starting again with each stream's SSRC. A delay held up by a busy
-  receiver or a queue that keeps growing lowers the rate; a queue standing at a
-  full bottleneck does not, as above. What the browser's link does, the passed
-  stream's queue answers, not the Mac's controller.
+  does: `RCTL` every 50 ms once a picture packet has arrived, with the delay,
+  the bursty loss and the bandwidth estimate made as above from when the
+  receiver reads each picture packet, and all of them starting again with each
+  stream's SSRC. A packet's size is its RTP packet as received, header included
+  and authentication tag left out. Each strip's SSRC numbers its own packets,
+  so the loss follows each strip's on its own. What the browser's link does, the
+  passed stream's queue answers, not the Mac's controller.
+- **A congested link.** With the Mac mini's picture UDP shaped on the gateway's
+  side to 30 Mbit/s (a token bucket of 8 KB, 400 ms of queue) under a
+  full-screen noise video, reports of the delay alone, with no loss and an
+  estimate of 60,000, let the target go back to 58,448 and hold: the link
+  dropped about half the packets and the picture stopped for 40 s and more. With
+  the loss and the estimate as above, the estimate read about 29,000 kbit/s, the
+  target settled between 24,080 and 32,362, and the link dropped nothing. A
+  32 KB bucket, which lets the start of each picture through at the LAN's speed,
+  made some samples read 39,000 to 49,000: the target climbed past the link for
+  a few seconds each time, the link dropped packets and the picture paused, and
+  the next samples took it back down. Shaped to 20 Mbit/s, below the floor, the
+  target went to 20,771 within 10 s, where the noise came at about 14 Mbit/s,
+  under the link (Mac mini, macOS 27.3.1, 2026-12-28).
 - **Apple's viewer.** It offers four tiles, sends `RCTL` every 50 ms, and
   acknowledges each decoded tile picture
   ([Repeats of a still screen](#repeats-of-a-still-screen)). Its video
@@ -2359,8 +2403,7 @@ round-trip time, one-way delay and loss (virtual Mac, macOS 26.7.1,
   selected by a quality control.
 
 These are the virtual Mac's measurements, with synthetic reports except where
-the shaped link is named. A congested link to a physical Mac has not been
-observed.
+a shaped link is named, and the Mac mini's where it is named.
 
 ### The sound
 

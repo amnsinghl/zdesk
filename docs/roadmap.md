@@ -310,8 +310,8 @@ one-way delay and nothing dropped. Two things would take it past QA:
   datagram behind it until it is sent again, and a link slower than the Mac's
   20 Mbit/s floor ([Rate control](apple-vnc-889.md#rate-control)) queues the
   excess instead of losing it, so the picture falls seconds behind. The Mac
-  also sets its rate from the delay it sees, and TCP turns the link's losses
-  into queueing delay first. Over UDP the excess is lost, the gateway asks for
+  also sets its rate from the delay, loss and rate the gateway sees, and TCP
+  turns the link's losses into queueing delay first. Over UDP the excess is lost, the gateway asks for
   a keyframe, and the picture stays current.
 
   The plan is to keep the session on TCP and have the relay also listen on UDP

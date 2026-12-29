@@ -1386,16 +1386,16 @@ screen moves, and a screen with little movement comes far under the target
 ([Rate control](apple-vnc-889.md#rate-control)); this is automatic media-stream
 behavior, not Standard mode's **Adaptive** quality choice. The gateway offers
 Apple's bitrate entries and sends the rate reports Apple's viewer sends, every
-50 ms, with the one-way delay of the picture packets reaching it, no loss and a
-bandwidth estimate that never binds. Of the three things that lower the Mac's
-target, a delay that holds or grows, the bandwidth estimate and a bursty loss,
-only the delay is the gateway's to report, so the Mac walks its encoder between
-those bounds by the link between it and the gateway. A delay that slowly falls,
-which is what a queue standing at a full bottleneck reads as, lowers nothing.
-That is the only walk a passed stream has. Unlike wlshare's
-stream, which walks its quality and frame rate by the fence round trip to the browser, the
-delay the Mac hears ends at the gateway: nothing reports the browser's queue
-back to it.
+50 ms, made as Apple's viewer makes them from the picture packets reaching it:
+the one-way delay, the longest run of packets lost, and a bandwidth estimate
+timed from a picture's packets. Each lowers the Mac's target: a delay that holds
+or grows, a bursty loss, and an estimate below the next step up, so the Mac
+walks its encoder between those bounds by the link between it and the gateway,
+and a link slower than the target holds it near the link's rate. That is the
+only walk a passed stream has. Unlike wlshare's
+stream, which walks its quality and frame rate by the fence round trip to the browser, what
+the Mac hears ends at the gateway: nothing reports the browser's queue back to
+it.
 
 Two controls with similar names therefore remain separate:
 
@@ -2377,9 +2377,11 @@ at 4:4:4 in another:
   bitmap path the host's updates are decoded here and its socket is read at the
   gateway's own speed: it adapts to the gateway, and the tiles follow the
   browser's painting.
-- **A Mac** walks its HEVC or H.264 down by a one-way delay to the gateway that
-  holds or grows, which on a LAN is never behind; one that slowly falls, as a
-  queue standing at a bottleneck reads, lowers nothing. A browser that falls behind fills the gateway's queue,
+- **A Mac** walks its HEVC or H.264 down by what the gateway reports of the
+  link between them, as Apple's viewer reports it: a one-way delay that holds or
+  grows, a run of packets lost, and a bandwidth estimate under the next step,
+  which on a LAN is never behind; a slower link holds it near the link's rate,
+  down to its 20 Mbit/s floor. A browser that falls behind fills the gateway's queue,
   which drops to the next IDR and asks the Mac for one. A still screen comes far
   under the Mac's target, so a slow link carries it, and falls behind one with
   much motion. An `ard` target in Standard mode does not fall behind there, but
