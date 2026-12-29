@@ -2407,11 +2407,11 @@ observed.
   offer restarts both under new SSRCs on the same ports (virtual Mac, macOS
   26.7.1, 2026-12-28). The receiver carries on across it.
 - **Judge sound on a physical Mac.** The virtual Mac is laggy whenever it plays
-  sound, so sound quality, performance and long sessions are judged on a
-  physical Mac. Whether its sound fails after a minute is
-  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced): a tone at a 2x
-  display came clean for 105 s to a probe (virtual Mac, macOS 26.7.1,
-  2026-12-28).
+  sound, and under Apple's own viewer a looping tone at a 2x display went
+  distorted after about a minute and then silent (virtual Mac viewed from a
+  physical Mac, 2026-09-25). So sound quality, performance and long sessions are
+  judged on a physical Mac. Whether zDesk's own stream fails the same way is
+  [not confirmed](apple-vnc-889-unconfirmed.md#not-reproduced).
 
 ### RFB while the stream runs
 

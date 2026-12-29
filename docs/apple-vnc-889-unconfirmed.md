@@ -47,9 +47,10 @@ contradict are corrected in apple-vnc-889.md instead.
   a bare AudioSpecificConfig, fell back to AAC-LC and logged `'bada'` packets. 2026-12-28,
   Safari 27.0: it decodes the bare configuration and refuses the ES_Descriptor, as Chrome
   does. The Safari 26.6 behaviour can't be checked on a current Safari.
-- **The guest's sound fails after a minute.** Earlier: a looping tone at a 2x display went
-  distorted, then silent, under zDesk and under Apple's viewer (2026-09-25). 2026-12-28: a
-  probe received 105 s of tone, clean. Apple's viewer was not rechecked.
+- **The guest's sound fails after a minute under zDesk.** Earlier: a looping tone at a 2x
+  display went distorted, then silent, in zDesk's stream as it did under Apple's viewer
+  (2026-09-25). 2026-12-28: a probe received 105 s of the tone, clean. The failure under
+  Apple's viewer was not rechecked; it keeps its first date in apple-vnc-889.md.
 
 ## Seen, not established
 
