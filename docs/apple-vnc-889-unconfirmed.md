@@ -12,16 +12,14 @@ Figures that depend only on content, the machine or the network are not listed.
 
 ## Not reproduced
 
-These claims were in apple-vnc-889.md. The remeasurement did not see them.
+These claims were in apple-vnc-889.md. The remeasurement did not see them, and the Mac's code
+for the measured build does not settle them. Claims that today's readings and the code both
+contradict are corrected in apple-vnc-889.md instead.
 
 - **A status message in the cleartext window.** Earlier (2026-09-21): the Mac could send a
   `MiscStatus` between `SetEncryption` and the rekey, notably after a server restart with
   stale clipboard state. 2026-12-28: no message arrived before the rekey in nine daemon
   restarts, across three orders of the opening messages.
-- **The pointer stops while the desktop paints.** Earlier: without re-arming after a layout,
-  only the pointer stops. 2026-12-28: without a re-arm, everything stops, and only the
-  every-two-seconds status message keeps coming. That is now a confirmed finding. The
-  pointer-only form was not seen, with or without incremental polling.
 - **The Mac reads nothing while it writes.** Earlier: a client draining a large repaint
   slowly left its own messages unread. On a physical Mac playing a video, input went unread
   for tens of seconds and then arrived all at once. 2026-12-28, on the
@@ -36,8 +34,6 @@ These claims were in apple-vnc-889.md. The remeasurement did not see them.
   apart could make the window server abort and log the user out. 2026-12-28: both offers
   were answered each time, 4 runs in 4, with no abort.
 - **The Mac answers an offer twice.** 2026-12-28: one answer per offer, 7 offers in 7.
-- **A login pushes a whole screen unasked.** 2026-12-28: no pixel update came at any of six
-  logins.
 - **Adaptive's refinement as top-down strips on a slow link.** Earlier: at 500 kbit/s, the
   refinement came as one-tile-high strips from the top down. 2026-12-28: it waited for the
   motion to stop and came as two large rectangles. Also not seen: a cheaper picture at
@@ -54,42 +50,27 @@ These claims were in apple-vnc-889.md. The remeasurement did not see them.
 - **The guest's sound fails after a minute.** Earlier: a looping tone at a 2x display went
   distorted, then silent, under zDesk and under Apple's viewer (2026-09-25). 2026-12-28: a
   probe received 105 s of tone, clean. Apple's viewer was not rechecked.
-- **Display selection takes 2–3 s.** 2026-12-28: answered in milliseconds to a fraction of
-  a second. That is now the confirmed finding.
 
 ## Seen, not established
 
-These were seen on 2026-12-28 but rest on a single setup, a few runs or an inference.
+These were seen on 2026-12-28 but rest on a few runs. The Mac's code for the measured build
+does not settle them.
 
-- **The rate isn't lowered while the reported delay falls.**
-  - The setup: the Mac's UDP was shaped to 30 Mbit/s, and a gateway session ran through
-    it.
-  - What happened: the target went back to its top and stayed there. The Mac then sent
-    keyframes several times a second, and no picture reached the page for 12 s.
-  - With synthetic reports, any steady delay walked the target down to the floor. A high
-    delay that slowly fell did not, and that slow fall is what zDesk's estimator reports
-    when the queue is full.
-  - The rule "lowered only while the delay holds or grows" is inferred from these runs.
-- **The audio-video service ends itself after an abrupt close.** Ten seconds after a probe
-  closed the stream abruptly, the service ended itself, twice. In 30 sessions that closed
-  the screen-sharing connection first, it didn't. It also ended itself once, about 24 s
-  after a gateway session closed. Whether the gateway's own close sets it off was not
-  tested.
-- **An unasked second message 1.** After the answer, a second message 1 sometimes came,
-  and the stream restarted. That was 1 session in 7, and 3 in about 38. It couldn't be
-  produced on demand.
+- **What makes the audio-video service's stop hang.** When a stream's stop doesn't finish
+  within 10 s, the service ends itself on purpose (confirmed in the code, and seen three
+  times). Each time, the stop was waiting on a receive that never returned. It happened twice
+  after a probe closed the stream abruptly, and once after a gateway session closed. In 30
+  sessions that closed the screen-sharing connection first, it didn't. Why the receive stays
+  blocked, and how often the gateway's own close sets it off, are not known.
 - **Two message 1s for one resize under Apple's viewer.** Two resizes took 3.0 s and
-  brought two message 1s and two answers. The drags weren't in a set sequence.
+  brought two message 1s and two answers. The drags weren't in a set sequence. This fits the
+  confirmed race that sometimes sends a second message 1 after a display change, but it was
+  not tied to it.
 - **When a hidden viewer gets the change.** Once shown again, the viewer got the change made
   while it was hidden after 8.0, 2.0 and 39.2 s, in three rounds. The doc had 2–7 s. The Mac
   has no schedule for pushing an owed change: arming after the show queues no refresh, and the
   change goes out when the sender next wakes. That fits an irregular delay, but three rounds
   don't give a range.
-
-## Awaiting the code check
-
-These measurements are being checked against the disassembly of the build that was
-measured. Each moves to apple-vnc-889.md if the code confirms it, or stays here with what the
-code says.
-
-(To be filled in from the check's verdicts.)
+- **Why the first refresh request of a stream can bring a keyframe.** In an acknowledged
+  stream, a refresh request brings a refresh picture, as the code routes it. The first such
+  request, 8 s into the stream, still brought a full keyframe. The code didn't show why.
