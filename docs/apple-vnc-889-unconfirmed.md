@@ -24,8 +24,10 @@ contradict are corrected in apple-vnc-889.md instead.
   slowly left its own messages unread. On a physical Mac playing a video, input went unread
   for tens of seconds and then arrived all at once. 2026-12-28, on the
   guest: input was never more than 0.17 s behind. The receive queue was empty in 1,534
-  samples. Behind a 300 kbit/s page, nothing was left unread either. The original ran on a
-  physical Mac and was not repeated there. In the High Performance form, the gateway now
+  samples. Behind a 300 kbit/s page, nothing was left unread either. On the Mac mini (macOS
+  27.3.1), full-screen noise in Adaptive and Full with the browser's link or the Mac's held to
+  20, 5 and 1 Mbit/s never left more than 34 bytes unread. The original's video was
+  not repeated. In the High Performance form, the gateway now
   passes the stream untouched, so a CPU cap may not throttle what it reads.
 - **A shrinking display often costs the connection.** Earlier: the agent's crash during a
   shrink often dropped the connection. 2026-12-28: the crash came 12 times in 12 with the

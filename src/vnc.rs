@@ -186,6 +186,10 @@ const MAX_STANDARD_BODY: u32 = 64 << 20;
 /// docs/apple-vnc-889.md), and a large buffer here would show it a fast one. A
 /// session of the Mac's Full quality, which has no precision to adapt, is read
 /// as any VNC server is, and its tiles pace the browser.
+///
+/// It holds the Mac to this much a round trip on a fast link too, which Adaptive,
+/// the choice for a slow one, takes, and Full quality is not held to: see "A
+/// Standard Mac's Adaptive picture at a fast link's rate" in docs/roadmap.md.
 const STANDARD_RECEIVE_BUFFER: usize = 32 * 1024;
 /// The longest a passed stream's fence echo is held for the browser's delivery of
 /// what came before it ([`VideoSink::fence_hold`]). A client that is not drawing
