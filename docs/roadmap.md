@@ -58,6 +58,27 @@ traces a scroll leaves. Its note and the guide go on recommending it where
 memory is short, on a phone or tablet. The choices offered and how one is
 picked stay as they are.
 
+### A Standard Mac's Adaptive picture at a fast link's rate
+
+The connection a Mac's Adaptive picture comes on has a 32 KiB receive buffer
+(`STANDARD_RECEIVE_BUFFER` in `src/vnc.rs`), which keeps a slow browser's
+picture close behind the Mac but holds a fast link to 32 KiB a round trip to the
+Mac ([A Standard Mac's own picture, passed through](architecture.md#a-standard-macs-own-picture-passed-through)).
+Left to the system, the buffer lets the Mac's updates wait in the gateway behind
+a slow browser. What fits is a buffer that follows the browser's painting, from 32 KiB
+up, and two things stand in the way, both found on 2026-12-28:
+
+- **Linux does not open the window past the one the connection opened with**
+  for a buffer set after connecting, however large: about 64 KB. Raising it
+  takes `TCP_WINDOW_CLAMP` beside the buffer, a `libc` call socket2 does not
+  make, and whether macOS and Windows honour a raised buffer is not known.
+- **The painting's measure needs work.** A prototype that set both, to twice
+  50 ms of painting, still sent only 11 MB/s on the open link, and let up to
+  3 MB wait behind a slow browser as the motion began.
+
+Until it comes, Adaptive is the choice for a slow link, and a fast one has Full
+quality, which is not held to it.
+
 ## Under consideration
 
 ### Verifying an RDP host's certificate

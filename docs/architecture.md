@@ -1737,7 +1737,15 @@ Adaptive picture's framing, and nothing else of it needed passing.
   against a page acknowledging at once 40 ms away, Full quality's view of a 1x
   and a 2x screen together came at 6.8 MB/s held to it, 15.0 MB/s held to the
   painting, and 17.6 MB/s unpaced, the round trip the same. Below about
-  260 kbit/s the bound is its floor.
+  260 kbit/s the bound is its floor. The receive buffer holds a fast link to
+  32 KiB a round trip as well: a Mac mini 5 ms away sent 5.6–7 MB/s of
+  full-screen noise behind it, and 18.7–21 MB/s behind the system's own buffer,
+  which behind a browser at 20, 5 or 1 Mbit/s let up to 2.25 MB of the Mac's
+  updates wait in the gateway and had the picture come to rest after a still
+  screen 1–4 s later (macOS 27.3.1, 2026-12-28). Adaptive is the choice for a slow link and
+  keeps the buffer, and a fast one has Full quality, which is not held to it;
+  a buffer that follows the painting is in the
+  [roadmap](roadmap.md#a-standard-macs-adaptive-picture-at-a-fast-links-rate).
 - **Started over, never repainted.** The plan does not resume
   (`Passthrough::resumes`): the engine ends when the page detaches, and a
   reattach starts one, which
