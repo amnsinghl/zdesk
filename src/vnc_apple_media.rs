@@ -2885,6 +2885,7 @@ impl MediaStream {
     pub fn handed_over(&mut self) {
         self.pending = false;
         self.set_up = false;
+        self.invited = false;
         self.offered = None;
         self.owed = Owed::Nothing;
     }
@@ -5845,6 +5846,24 @@ mod tests {
             m.offer(&[(1600, 1000)]).is_none(),
             "one offer for the naming"
         );
+    }
+
+    /// A naming the old agent made that no offer took is not carried over a
+    /// login: the display back waits for the new agent's message 1.
+    #[test]
+    fn a_login_lets_the_old_agents_naming_go() {
+        let mut m = media();
+        offer_on_ports(&mut m, (1600, 1000));
+        m.stopped();
+        m.test_named();
+        m.handed_over();
+        m.stopped();
+        assert!(
+            m.offer(&[(1600, 1000)]).is_none(),
+            "nothing on the old agent's naming"
+        );
+        m.test_named();
+        assert!(m.offer(&[(1600, 1000)]).is_some(), "offered on message 1");
     }
 
     /// A refusal is an error, which ends the session as it ends Apple's viewer's.
