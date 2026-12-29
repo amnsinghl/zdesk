@@ -1163,12 +1163,15 @@ rectangle.
   sends, the daemon estimates the link's bytes a second from how fast its socket
   empties, and holds the next update, pushed or asked for, while more than a
   tenth of that is still queued. The viewer does no pacing of its own.
-- **A physical display needs the pushes.** In Standard mode on a physical Mac's
-  panel an incremental request alone is answered late: armed at 1,000,000, a
-  scrolling window drew 2–9 updates a second with the Mac silent for a second at
-  a time, where the same scroll on a virtual display drew 20–30. With the
-  interval at 0 the physical display is smooth (a physical Mac, macOS 26,
-  2026-10-02). The virtual Mac's own display keeps up with requests alone (macOS
+- **Requests alone get half the pushes' updates on a Mac.** In Standard mode,
+  armed at 1,000,000 with an incremental request after every update, a Mac
+  mini's panel drew a full-screen animation at 27–30 updates a second where 0
+  drew 57–60, and a scrolling window at 21–47 where 0 drew 59–80, with waits of
+  up to a third of a second. A virtual display on the same Mac did the same:
+  28–30 against 57–61 for the animation, 31–38 against 116–134 for the scroll.
+  The panel was no slower than the virtual display, and the Mac never fell
+  silent for a second (Mac mini with a display connected, macOS 27.3.1,
+  2026-12-28). The virtual Mac's own display keeps up with requests alone (macOS
   26.7.1, 2026-12-28).
 - **Each update carries one rectangle, read off the screen as it is sent.** The
   daemon keeps the rectangles the screen changed in, merging one into another
