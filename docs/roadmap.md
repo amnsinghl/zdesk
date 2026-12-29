@@ -97,6 +97,19 @@ a per-target pin — the certificate's public key or its SHA-256 fingerprint in 
 target's configuration, compared against what the handshake presented — is the
 one that fits. Absent a pin, today's behavior stands.
 
+### An RDP host's socket after its pipeline closes
+
+While an H.264 session's pipeline is open, the host's socket is given a 32 KB
+receive buffer after connecting (`PASSED_RECEIVE_BUFFER`,
+[The pipeline, passed on](rdp-client.md#the-pipeline-passed-on)), and given the
+buffer it had back when the pipeline closes. On Linux a buffer set after
+connecting is not grown past the window the connection opened with, about
+64 KB, so the one given back may not let the host send any faster than the
+small one did: a Standard Mac's connection showed it on 2026-12-28
+([A Standard Mac's Adaptive picture at a fast link's rate](#a-standard-macs-adaptive-picture-at-a-fast-links-rate)).
+Whether it holds a host that draws with bitmap updates after its pipeline
+closes is to be checked against a Windows host.
+
 ### Licensing on a Remote Desktop Session Host
 
 The licensing step accepts exactly one PDU: an `ERROR_ALERT` carrying
