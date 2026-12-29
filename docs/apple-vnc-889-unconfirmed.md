@@ -81,9 +81,10 @@ These were seen on 2026-12-28 but rest on a single setup, a few runs or an infer
 - **Two message 1s for one resize under Apple's viewer.** Two resizes took 3.0 s and
   brought two message 1s and two answers. The drags weren't in a set sequence.
 - **When a hidden viewer gets the change.** Once shown again, the viewer got the change made
-  while it was hidden after 8.0, 2.0 and 39.2 s, in three rounds. The doc had 2–7 s. The
-  spread may follow the Mac's schedule for pushing an owed change on a still screen (1.5, 4,
-  20 and 59.5 s). That it comes seconds later, not at once, is confirmed.
+  while it was hidden after 8.0, 2.0 and 39.2 s, in three rounds. The doc had 2–7 s. The Mac
+  has no schedule for pushing an owed change: arming after the show queues no refresh, and the
+  change goes out when the sender next wakes. That fits an irregular delay, but three rounds
+  don't give a range.
 
 ## Awaiting the code check
 
