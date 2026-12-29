@@ -84,9 +84,6 @@ These were seen on 2026-12-28 but rest on a single setup, a few runs or an infer
   while it was hidden after 8.0, 2.0 and 39.2 s, in three rounds. The doc had 2–7 s. The
   spread may follow the Mac's schedule for pushing an owed change on a still screen (1.5, 4,
   20 and 59.5 s). That it comes seconds later, not at once, is confirmed.
-- **Combined Display at mixed densities keeps a factor of 1.0.** The Mac mini's 1920-point
-  screen can't show 2720 points at actual size, so Apple's viewer fitted them (0.706). A
-  wider screen is needed to check the 1.0. The Retina-viewer half was not run.
 
 ## Awaiting the code check
 
